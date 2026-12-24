@@ -14,7 +14,7 @@ It links JUCE's GUI modules and, from the firmware ref under test, only the prot
 `SIM_BUILD`. It draws no logo.
 
 ```sh
-kickem-panel [--transport pty|pty:<link>|tcp:<host>:<port>|serial:<dev>[@<baud>]]
+kickem-panel [--transport pty[:<link>]|pipe[:<name>]|tcp:<host>:<port>|serial:<dev>[@<baud>]]
              [--throttle [BAUD]] [--control FILE] [--quiet]
              [--screen window|embedded] [--screen-source unix:<path>|tcp:<host>:<port>]
 ```
@@ -29,7 +29,8 @@ cmake --build build --target kickem-panel
 
 On macOS that makes `build/panel/KickEm.app`, an app bundle (executable `Contents/MacOS/KickEm`,
 with `build/panel/kickem-panel` a symlink to it); elsewhere `build/panel/kickem-panel`, a plain
-executable. The bundle is CMake's own (`MACOSX_BUNDLE`, `macos/Info.plist.in`), not JUCE's
+executable (`kickem-panel.exe` on Windows, a GUI program: its log is on stdout, which shows only when
+it is redirected). The bundle is CMake's own (`MACOSX_BUNDLE`, `macos/Info.plist.in`), not JUCE's
 `juce_add_gui_app`, so `juceaide` is still not needed.
 
 **A regular app on macOS.** The panel shows in the Dock and in Command-Tab as **KickEm**, with its
@@ -58,7 +59,7 @@ app is a regular app with its own window, in the Dock and in Command-Tab next to
 | `kick_Simulator.{h,cpp}` | Panel geometry (canvas units measured from a photo of the unit), drawing, SHIFT semantics, pad-colour, LED and slider-ladder decoding, and the packet each control sends |
 | `ScreenView.{h,cpp}` | The embedded screen: a small RFB client drawn in the display cut-out, and the mouse on it sent back as touches |
 | `PanelControl.{h,cpp}` | The scripting channel (`--control FILE`): the panel half of the in-tree simulator's `SimControl` |
-| `../transport/Transport.{h,cpp}` | pty, tcp and serial transports, and the throttle |
+| `../transport/` | pty, pipe (Windows), tcp and serial transports, and the throttle; see its README |
 
 ## On the wire
 

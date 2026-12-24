@@ -5,7 +5,7 @@ firmware repository URL and a branch. It fetches that ref, builds it, and runs i
 emulated front panel, so you can test a change to the Kick app, the audio engine or the Linux
 image without a unit.
 
-> **Status:** fast mode runs on macOS (Apple Silicon), and all seven checks (smoke, transport,
+> **Status:** fast mode runs on macOS (Apple Silicon) and on Windows 11, and all seven checks (smoke, transport,
 > modes, pads, sampler_looper, overlays, serial_faults) pass over the wire against
 > `integration/standalone`.
 > Faithful mode (the fork's Linux arm64 build in a QEMU VM) runs and its smoke test passes too.
@@ -32,6 +32,8 @@ real serial port. The protocol headers and control ids (`ComProtocol/PktMgr`,
 that extends the protocol still works.
 
 ## Quick start (macOS)
+
+On Windows: [Windows 10 and 11](#windows-10-and-11).
 
 Needs Xcode's command-line tools, CMake 3.22+, git and Python 3.8+.
 
@@ -133,8 +135,9 @@ lists them, and `kickem` names what is missing before it builds).
 
 ### Windows 10 and 11
 
-Fast mode runs natively on 64-bit Windows 11, and is written for Windows 10 version 1803 or later
-(the embedded screen uses unix sockets, which came with that version). Faithful mode
+Fast mode runs natively on 64-bit Windows 11, where every check passes. It is written for Windows
+10 version 1803 or later too (the embedded screen uses unix sockets, which came with that version),
+but has not been tried there. Faithful mode
 (`--mode vm`) does not run on Windows yet; `kickem` says so.
 
 Needs [Git for Windows](https://git-scm.com/download/win), Python 3.8+ and the Visual Studio 2022
@@ -166,6 +169,17 @@ The same works in PowerShell and the Command Prompt. What differs from macOS:
   planned: [`docs/WINDOWS_ASIO.md`](docs/WINDOWS_ASIO.md).
 - **The cache** is `%LOCALAPPDATA%\kickem` (`KICKEM_CACHE` moves it), the lock is in `%TEMP%`.
 - **The checks** are shell scripts: run them in Git Bash, for example `sh checks/smoke`.
+
+The first run took 3m36s on a 16-thread laptop with JUCE already downloaded (Kick 170 s, the panel
+19 s); a later run with nothing changed is LIVE after about 9 s.
+
+| Problem | What to do |
+|---|---|
+| `no Visual C++ compiler found` | Install the Build Tools with the command above. Visual Studio's installer alone, without the C++ workload, is not enough |
+| `the Windows patches ... do not apply to this ref` | The ref is older or newer than the patches: rebase it onto a recent `main`, or see [`patches/firmware/README.md`](patches/firmware/README.md) |
+| `'kickem' is not recognized` | Start it as `.\kickem`, from the repository's directory |
+| `Python was not found` (the Microsoft Store's placeholder) | Install Python with the command above and open a new terminal |
+| It waits for another emulator | One runs already: `.\kickem status`, `.\kickem stop` |
 
 ## Modes
 
@@ -445,9 +459,10 @@ another 10 minutes after the build.
 
 ## Panel downloads
 
-Tagged releases (`panel-v*`) carry the panel for macOS arm64 (`KickEm.app`), Linux x86_64 and
-Linux arm64 (`kickem-panel`)
-(`.github/workflows/panel.yml`; no Windows build yet; `kickem` builds the panel there). Use a
+Tagged releases (`panel-v*`) carry the panel for macOS arm64 (`KickEm.app`), Linux x86_64,
+Linux arm64 and Windows x86_64 (`kickem-panel`), built by `.github/workflows/panel.yml` (Windows from
+the first release after 1.0.0). They are the panel alone, without the Kick app: for the whole
+emulator use `kickem run`. Use a
 release to drive a VM's or a unit's serial port without building anything; `kickem` itself always
 builds the panel from the firmware ref it runs, so a fork that changes the protocol is followed.
 Each archive has `BUILD-INFO.txt` with the firmware commit its protocol headers came from.
@@ -460,11 +475,20 @@ Each archive has `BUILD-INFO.txt` with the firmware commit its protocol headers 
 - **Linux** (glibc 2.35 or later: Ubuntu 22.04, Debian 12): needs X11 and FreeType
   (`libx11-6 libxext6 libxrandr2 libxinerama1 libxcursor1 libfreetype6`); under Wayland it runs
   through Xwayland.
+- **Windows** (64-bit, 10 version 1803 or later, 11): a ZIP with `kickem-panel.exe`; nothing to
+  install. It is not signed, so SmartScreen may stop it the first time: **More info** > **Run
+  anyway**.
 
 ```sh
 ./kickem-panel --transport pty                       # prints the pty path to give the app (KICK_SERIAL_DEVICE)
 ./kickem-panel --transport tcp:127.0.0.1:4555        # a QEMU guest's UART on -serial tcp:...,server
 ./kickem-panel --transport serial:/dev/ttyUSB0       # a unit's UART through a USB adapter
+```
+
+```bat
+kickem-panel.exe --transport pipe:kickem             &rem the pipe \\.\pipe\kickem, for KICK_SERIAL_DEVICE
+kickem-panel.exe --transport tcp:127.0.0.1:4555      &rem a QEMU guest's UART
+kickem-panel.exe --transport serial:COM3             &rem a unit's UART through a USB adapter
 ```
 
 ## Status
@@ -476,6 +500,7 @@ Each archive has `BUILD-INFO.txt` with the firmware commit its protocol headers 
 | 5b | `checks/transport`, `modes`, `pads`, `sampler_looper`, `overlays` (ports of the in-tree `sim_*.sh`) and `serial_faults` (/goal-serial phase 5); panel fault injection (`raw`, `split`, `close`, `reopen`) | done: all pass against `integration/standalone` (2026-10-29); the fault test found the reader bugs fixed in KickEm-Tools/0700-AAM #17; drift against `main` in `checks/README.md` |
 | 6 | Faithful mode: QEMU arm64 VM with the fork's `KT_Kick-linux-arm64`, panel on the VM's serial port | done: `kickem run --mode vm`, `checks/smoke --mode vm` passes (hvf and TCG) against `integration/standalone` |
 | 7 | Reusable CI workflow for forks (`test-firmware.yml`), the emulator's own CI (`self-test.yml`), panel release builds (`panel.yml`) | done: fast smoke and faithful smoke pass in CI against `KickEm-Tools/0700-AAM` `main`; panel builds for macOS arm64, Linux x86_64 and arm64. Not yet tagged: `v1` and `panel-v0.1.0` wait for the go-ahead |
+| - | Fast mode on Windows (`patches/firmware`, the named pipe, COM ports, `kickem.cmd`); the panel build for Windows x86_64 | done on Windows 11: all checks pass. Windows 10 and a real COM port not tried; faithful mode and `test-firmware.yml` do not run on Windows; ASIO planned |
 | - | The embedded screen (`--screen embedded`): the firmware's `KICK_SCREEN_MIRROR` in fast mode, QEMU's VNC server in faithful mode; `checks/embedded_screen` | done, see [The screen](#the-screen-embedded-or-in-its-own-window) |
 
 ## Layout
@@ -483,15 +508,16 @@ Each archive has `BUILD-INFO.txt` with the firmware commit its protocol headers 
 | Path | What |
 |---|---|
 | `panel/` | The front panel, `kickem-panel` (`KickEm.app` on macOS, `panel/macos/`), and its embedded screen (`ScreenView`, an RFB client); see `panel/README.md` |
-| `cli/` | `kickem_ui.py`: what `kickem` prints, the compact view and its details view, and the plain output |
-| `transport/` | pty, TCP and serial transports for the panel, and the throttle |
+| `cli/` | `kickem_ui.py`: what `kickem` prints, the compact view and its details view, and the plain output; `kickem_platform.py`: processes, locks, console and compiler on POSIX and Windows |
+| `patches/firmware/` | What `kickem` applies to the firmware on Windows |
+| `transport/` | pty (Windows: named pipe), TCP and serial transports for the panel, and the throttle |
 | `cmake/` | `KickemFirmware.cmake`: fetches the firmware by URL and ref, and exposes the protocol targets |
 | `tools/protocol_roundtrip/` | Encodes and decodes packets with the fetched ref's `CPktMgr`, as the app's serial reader does |
 | `modes/fast/` | How fast mode builds and runs a fork (it lives in `kickem`) |
 | `modes/vm/` | Faithful mode: `kickem_vm.py` (image, provisioning, boot, deploy, QMP), `artifact.sh`, `guest/`, `run.sh` |
-| `checks/` | `smoke`, `transport`, `modes`, `pads`, `sampler_looper`, `overlays`, `serial_faults`, `embedded_screen`; `lib/` (`kickem_ctl`, `common.sh`, `wav_measure.py`, `row_highlight.py`, `png_diff.py`). See `checks/README.md` |
+| `checks/` | `smoke`, `transport`, `modes`, `pads`, `sampler_looper`, `overlays`, `serial_faults`, `embedded_screen`; `lib/` (`kickem_ctl`, `common.sh`, `platform.sh`, `wav_measure.py`, `row_highlight.py`, `png_diff.py`). See `checks/README.md` |
 | `content/StarterKit/` | The Starter Kit: synthesised samples and a demo project, CC0 |
-| `kickem` | The launcher |
+| `kickem`, `kickem.cmd` | The launcher, and what starts it on Windows |
 | `.github/workflows/`, `.github/ci/` | `test-firmware.yml` (the reusable workflow for forks), `self-test.yml` (this repository's CI), `panel.yml` (panel builds and releases); the scripts they run. See `.github/workflows/README.md` |
 
 ## Building the tools by hand
@@ -502,6 +528,8 @@ cmake -S . -B build                                   # protocol_roundtrip only;
 cmake -S . -B build -DKICKEM_FIRMWARE_DIR=/path/to/0700-AAM -DKICKEM_PROTOCOL_JUCE=juce   # also the panel
 cmake --build build && ./build/tools/protocol_roundtrip/protocol_roundtrip
 ```
+
+On Windows, in an "x64 Native Tools" prompt, add `-G Ninja` and leave the `export` out.
 
 See `cmake/README.md` for the options, including how the JUCE include in `dcl_contracts.h` is
 satisfied.

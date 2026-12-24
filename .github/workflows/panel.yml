@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 #
-# Builds kickem-panel for macOS arm64 (the app bundle KickEm.app), Linux x86_64 and Linux arm64 (a
-# plain executable, kickem-panel). On a tag panel-v* it attaches
+# Builds kickem-panel for macOS arm64 (the app bundle KickEm.app), Linux x86_64, Linux arm64 and
+# Windows x86_64 (a plain executable, kickem-panel). On a tag panel-v* it attaches
 # the builds to a GitHub Release; workflow_dispatch and pull requests that touch the panel build
 # them as workflow artifacts only.
 #
@@ -9,8 +9,6 @@
 # is built against KickEm-Tools/0700-AAM at the ref below (recorded in each build's
 # BUILD-INFO.txt); `kickem` always builds the panel from the firmware ref it runs, so a fork that
 # changes the protocol should use that, not a release.
-#
-# Windows is not built here yet; the panel builds there with MSVC (README, Windows 10 and 11).
 name: panel
 
 on:
@@ -47,6 +45,9 @@ jobs:
             runner: ubuntu-22.04
           - target: linux-arm64
             runner: ubuntu-22.04-arm
+          # Visual Studio 2022; the C++ runtime is linked in, so the program needs no redistributable.
+          - target: windows-x86_64
+            runner: windows-2022
     env:
       MACOSX_DEPLOYMENT_TARGET: "12.0"
       CPM_SOURCE_CACHE: ${{ github.workspace }}/.cpm
@@ -89,6 +90,11 @@ jobs:
         shell: bash
         run: |
           gen=""; [ "$RUNNER_OS" = Linux ] && gen="-G Ninja"
+          if [ "$RUNNER_OS" = Windows ]; then   # MSVC without a developer prompt; no backslashes for CMake
+            gen="-A x64"
+            GITHUB_WORKSPACE=$(cygpath -m "$GITHUB_WORKSPACE")
+            CPM_SOURCE_CACHE=$(cygpath -m "$CPM_SOURCE_CACHE")
+          fi
           # shellcheck disable=SC2086
           cmake -S emulator -B build $gen -DCMAKE_BUILD_TYPE=Release \
             -DKICKEM_FIRMWARE_DIR="$GITHUB_WORKSPACE/firmware" -DKICKEM_PROTOCOL_JUCE=juce \
@@ -98,7 +104,7 @@ jobs:
         shell: bash
         run: |
           jobs=$( (nproc || sysctl -n hw.ncpu) 2>/dev/null )
-          cmake --build build --target kickem-panel --parallel "$jobs"
+          cmake --build build --config Release --target kickem-panel --parallel "$jobs"
 
       - name: Package
         id: package
@@ -116,6 +122,9 @@ jobs:
             strip "dist/$name/$exe" 2>/dev/null || true
             codesign --force --deep --sign - "dist/$name/KickEm.app"
             codesign --verify --deep --strict "dist/$name/KickEm.app"
+          elif [ "$RUNNER_OS" = Windows ]; then
+            exe="kickem-panel.exe"
+            cp build/panel/Release/kickem-panel.exe "dist/$name/"
           else
             exe="kickem-panel"
             cp build/panel/kickem-panel "dist/$name/"
@@ -139,23 +148,37 @@ jobs:
               echo "or open it once from Finder with right-click > Open (or allow it in System Settings >"
               echo "Privacy & Security). Needs macOS 12 or later on Apple Silicon. To give it arguments,"
               echo "start its executable: KickEm.app/Contents/MacOS/KickEm --transport pty"
+            elif [ "$RUNNER_OS" = Windows ]; then
+              echo "Windows: 64-bit Windows 10 (version 1803 or later) or 11; nothing to install. It is not"
+              echo "signed, so SmartScreen may stop it the first time: More info > Run anyway."
             else
               echo "Linux: needs X11 and FreeType (Debian/Ubuntu: libx11-6 libxext6 libxrandr2 libxinerama1"
               echo "libxcursor1 libfreetype6). Under Wayland it runs through Xwayland."
             fi
             echo
-            echo "Usage: $exe --transport pty | tcp:HOST:PORT | serial:/dev/tty... [--control FILE]"
+            if [ "$RUNNER_OS" = Windows ]; then
+              echo "Usage: $exe --transport pipe | tcp:HOST:PORT | serial:COM3 [--control FILE]"
+            else
+              echo "Usage: $exe --transport pty | tcp:HOST:PORT | serial:/dev/tty... [--control FILE]"
+            fi
             echo "See https://github.com/$GITHUB_REPOSITORY#readme"
           } > "dist/$name/BUILD-INFO.txt"
           cat "dist/$name/BUILD-INFO.txt"
           file "dist/$name/$exe"
           echo "exe=$exe" >> "$GITHUB_OUTPUT"
-          tar -C dist -czf "dist/$name.tar.gz" "$name"
-          ( cd dist && (shasum -a 256 "$name.tar.gz" 2>/dev/null || sha256sum "$name.tar.gz") > "$name.tar.gz.sha256" )
+          if [ "$RUNNER_OS" = Windows ]; then
+            archive="$name.zip"
+            ( cd dist && 7z a -bso0 "$archive" "$name" )
+          else
+            archive="$name.tar.gz"
+            tar -C dist -czf "dist/$archive" "$name"
+          fi
+          ( cd dist && (shasum -a 256 "$archive" 2>/dev/null || sha256sum "$archive") > "$archive.sha256" )
           echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "archive=$archive" >> "$GITHUB_OUTPUT"
 
-      # Starts the binary that was just packaged and checks it opens a pty (no app on the other
-      # end), so a release never ships a binary that cannot start.
+      # Starts the binary that was just packaged and checks it opens a pty, on Windows a named
+      # pipe (no app on the other end), so a release never ships a binary that cannot start.
       - name: Start it
         shell: bash
         run: |
@@ -166,7 +189,8 @@ jobs:
           else
             run=""
           fi
-          $run "$bin" --transport pty > panel-start.log 2>&1 &
+          link=pty; [ "$RUNNER_OS" = Windows ] && link=pipe
+          $run "$bin" --transport "$link" > panel-start.log 2>&1 &
           pid=$!
           for _ in $(seq 1 40); do grep -q "SimSerial: listening on" panel-start.log && break; sleep 0.5; done
           kill "$pid" 2>/dev/null || true
@@ -177,8 +201,8 @@ jobs:
         with:
           name: ${{ steps.package.outputs.name }}
           path: |
-            dist/${{ steps.package.outputs.name }}.tar.gz
-            dist/${{ steps.package.outputs.name }}.tar.gz.sha256
+            dist/${{ steps.package.outputs.archive }}
+            dist/${{ steps.package.outputs.archive }}.sha256
           if-no-files-found: error
 
   release:
@@ -206,8 +230,9 @@ jobs:
           | \`kickem-panel-*-macos-arm64.tar.gz\` | macOS 12+ on Apple Silicon: \`KickEm.app\` (not notarised: \`xattr -dr com.apple.quarantine KickEm.app\`, or right-click > Open) |
           | \`kickem-panel-*-linux-x86_64.tar.gz\` | Linux x86_64, glibc 2.35+ (Ubuntu 22.04, Debian 12) |
           | \`kickem-panel-*-linux-arm64.tar.gz\` | Linux arm64, glibc 2.35+ |
+          | \`kickem-panel-*-windows-x86_64.zip\` | 64-bit Windows 10 (1803+) and 11 (not signed: SmartScreen, More info > Run anyway) |
 
-          The protocol comes from ${FIRMWARE_REPOSITORY} ${FIRMWARE_REF} (see BUILD-INFO.txt in each archive). \`kickem\` builds its own panel from the firmware ref it runs; use a release to drive a unit's or a VM's serial port without building anything. No Windows build yet.
+          The protocol comes from ${FIRMWARE_REPOSITORY} ${FIRMWARE_REF} (see BUILD-INFO.txt in each archive). \`kickem\` builds its own panel from the firmware ref it runs; use a release to drive a unit's or a VM's serial port without building anything.
           EOF
-          gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/*.sha256 -R "$GITHUB_REPOSITORY" \
+          gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/*.zip dist/*.sha256 -R "$GITHUB_REPOSITORY" \
             --title "kickem-panel ${GITHUB_REF_NAME#panel-v}" --notes-file notes.md --verify-tag

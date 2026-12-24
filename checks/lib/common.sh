@@ -12,6 +12,7 @@
 CHECKS=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$CHECKS/.." && pwd)
 CTL="$CHECKS/lib/kickem_ctl"
+. "$CHECKS/lib/platform.sh"
 MODE=fast
 SCREEN=embedded
 RUN_ARGS=""
@@ -92,7 +93,7 @@ stop_emulator() {
 }
 
 state() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get(sys.argv[2], ""))' "$RUN/state.json" "$1"; }
-alive() { kill -0 "$KPID" 2>/dev/null; }
+alive() { running "$KPID"; }
 kbuild() { state kick_build; }
 
 # The probe's clock: seconds of master output written so far (32-bit float stereo, 48 kHz),

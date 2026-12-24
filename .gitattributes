@@ -1,0 +1,4 @@
+# LF in the repository and in every working tree, whatever core.autocrlf says: sh, Python's #! line,
+# the Linux guest and `git apply` need it on Windows too.
+* text=auto eol=lf
+*.cmd text eol=crlf

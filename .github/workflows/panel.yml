@@ -10,8 +10,7 @@
 # BUILD-INFO.txt); `kickem` always builds the panel from the firmware ref it runs, so a fork that
 # changes the protocol should use that, not a release.
 #
-# Windows is not built: the transports (pty, tcp, serial) are POSIX (termios, BSD sockets); a
-# Winsock port of the tcp transport would be needed first.
+# Windows is not built here yet; the panel builds there with MSVC (README, Windows 10 and 11).
 name: panel
 
 on:
@@ -208,7 +207,7 @@ jobs:
           | \`kickem-panel-*-linux-x86_64.tar.gz\` | Linux x86_64, glibc 2.35+ (Ubuntu 22.04, Debian 12) |
           | \`kickem-panel-*-linux-arm64.tar.gz\` | Linux arm64, glibc 2.35+ |
 
-          The protocol comes from ${FIRMWARE_REPOSITORY} ${FIRMWARE_REF} (see BUILD-INFO.txt in each archive). \`kickem\` builds its own panel from the firmware ref it runs; use a release to drive a unit's or a VM's serial port without building anything. No Windows build yet (the transports are POSIX).
+          The protocol comes from ${FIRMWARE_REPOSITORY} ${FIRMWARE_REF} (see BUILD-INFO.txt in each archive). \`kickem\` builds its own panel from the firmware ref it runs; use a release to drive a unit's or a VM's serial port without building anything. No Windows build yet.
           EOF
           gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/*.sha256 -R "$GITHUB_REPOSITORY" \
             --title "kickem-panel ${GITHUB_REF_NAME#panel-v}" --notes-file notes.md --verify-tag

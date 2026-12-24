@@ -13,6 +13,10 @@ Each check takes the same arguments: `[--mode fast] [--screen embedded|window] [
 only changes where the screen is shown: the checks talk to the panel and the test-control module,
 never to a window, so they pass either way. Run times are after the build, on an Apple Silicon Mac.
 
+On Windows run them in Git Bash (Git for Windows), with the script named after `sh`:
+`sh checks/smoke`. `lib/platform.sh` stands in for what is missing there (`python3`, `kill -0`).
+`pads`, `transport` and `sampler_looper` need numpy, as elsewhere.
+
 | Check | What it proves | Run time | Needs in the fork (beyond `main` of 2026-10-29) |
 |---|---|---|---|
 | `smoke` | Boot and handshake over the wire; PUSH loads the Starter Kit; pad colours arrive; silent; PLAY four bars, STOP: PLAY / STOP LED packets, every whole second of the four bars above -40 dBFS, nothing above 0 dBFS, silent after STOP, the app alive. Prints the time from `kickem run` to sound | 20 s | `fix/ui-small` (#6: PUSH loads the selected demo) |

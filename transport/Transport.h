@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //
-// The byte pipe between the panel and the firmware's serial port: a pseudo-terminal, a TCP
-// socket (QEMU's serial backend), or a real serial port. POSIX only (macOS, Linux). See
-// transport/README.md.
+// The byte pipe between the panel and the firmware's serial port: a pseudo-terminal
+// (macOS, Linux), a named pipe (Windows), a TCP socket (QEMU's serial backend), or a real serial
+// port. See transport/README.md.
 #pragma once
 
 #include <chrono>
@@ -31,7 +31,7 @@ namespace kickem
         virtual int read( std::uint8_t* Data, std::size_t Size, int TimeoutMs ) = 0;
 
         /// What the firmware side must open, for the launcher and the log: the pty's slave path
-        /// (passed to the app as KICK_SERIAL_DEVICE), "tcp:127.0.0.1:4555", or the device path.
+        /// or the pipe's name (passed to the app as KICK_SERIAL_DEVICE), "tcp:127.0.0.1:4555", or the device path.
         virtual std::string peer() const = 0;
 
         /// The verb for the log line "SimSerial: <verb> <peer>": "listening on", "connected to", "opened".
@@ -57,7 +57,8 @@ namespace kickem
 
     /// Builds a transport from a --transport spec:
     ///   pty[:<symlink>]            a new pseudo-terminal (the panel owns the master side)
+    ///   pipe[:<name>]              Windows: a new named pipe, \\.\pipe\<name> (the panel owns the server end)
     ///   tcp:<host>:<port>          connect to a TCP serial backend (QEMU -serial tcp:...,server)
-    ///   serial:<device>[@<baud>]   a real serial port (default 230400 8N1, as the device)
+    ///   serial:<device>[@<baud>]   a real serial port (default 230400 8N1, as the device); COM3 on Windows
     std::unique_ptr<Transport> makeTransport( const std::string& Spec, int ThrottleBaud, std::string& Error );
 } // namespace kickem

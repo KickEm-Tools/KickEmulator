@@ -131,15 +131,41 @@ that are now in `KickEm-Tools/0700-AAM` `main`; a fork of a recent `main` has th
 older one needs them merged in (the table in [Pointing it at your fork](#pointing-it-at-your-fork)
 lists them, and `kickem` names what is missing before it builds).
 
-### Windows: coming soon
+### Windows 10 and 11
 
-Today the emulator is verified on macOS (Apple Silicon). Fast mode on a Linux desktop is not
-automated yet (the reusable CI runs faithful mode on Linux arm64 runners). On Windows, fast mode cannot run
-yet: the firmware's serial port (`juce_serialport`) is a stub there, and `kickem` and the panel use
-POSIX APIs (ptys, termios). Faithful mode is planned to work on Windows, with the panel connected
-to QEMU's serial port over TCP (`--vm-serial tcp` exists for that). It is coming, without a date
-yet; if you want it, say so in the
-[issue tracker](https://github.com/KickEm-Tools/KickEmulator/issues).
+Fast mode runs natively on 64-bit Windows 11, and is written for Windows 10 version 1803 or later
+(the embedded screen uses unix sockets, which came with that version). Faithful mode
+(`--mode vm`) does not run on Windows yet; `kickem` says so.
+
+Needs [Git for Windows](https://git-scm.com/download/win), Python 3.8+ and the Visual Studio 2022
+Build Tools with the C++ workload, which include CMake and Ninja (a Visual Studio 2022 with
+"Desktop development with C++" does as well):
+
+```bat
+winget install Git.Git Python.Python.3.13
+winget install Microsoft.VisualStudio.2022.BuildTools --override "--passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+```
+
+Then, in any terminal (no "Native Tools" prompt needed, `kickem` finds the compiler itself):
+
+```bat
+git clone https://github.com/KickEm-Tools/KickEmulator.git
+cd KickEmulator
+.\kickem run
+```
+
+The same works in PowerShell and the Command Prompt. What differs from macOS:
+
+- **The link** between the panel and `Kick` is a named pipe (`\\.\pipe\kickem-<pid>`) in place of a
+  pseudo-terminal. A unit's UART on a USB adapter is `--transport serial:COM3`.
+- **The firmware is patched.** `KickEm-Tools/0700-AAM` has no Windows serial port or screen mirror,
+  so `kickem` applies [`patches/firmware`](patches/firmware) to its cached checkout (never to your
+  repository). A ref that has its own Windows serial port is left alone; one the patches do not
+  apply to stops with a message.
+- **Audio** goes through Windows' own shared-mode audio (WASAPI) to the default output. ASIO is
+  planned: [`docs/WINDOWS_ASIO.md`](docs/WINDOWS_ASIO.md).
+- **The cache** is `%LOCALAPPDATA%\kickem` (`KICKEM_CACHE` moves it), the lock is in `%TEMP%`.
+- **The checks** are shell scripts: run them in Git Bash, for example `sh checks/smoke`.
 
 ## Modes
 
@@ -147,10 +173,10 @@ Both modes use the same panel and the same checks.
 
 | | Fast mode (`--mode fast`) | Faithful mode (`--mode vm`) |
 |---|---|---|
-| Runs | The fork's `Kick` app, built for the desktop (macOS, Linux) from the fork's source and connected to the panel over a pty | The fork's Linux arm64 `KT_Kick` build in a QEMU arm64 VM, with the panel on the VM's serial port |
+| Runs | The fork's `Kick` app, built for the desktop (macOS, Windows, Linux) from the fork's source and connected to the panel over a pty (Windows: a named pipe) | The fork's Linux arm64 `KT_Kick` build in a QEMU arm64 VM, with the panel on the VM's serial port |
 | For | Quick edits and rebuilds, a debugger, scripted checks | The device's Linux code paths and services; CI on firmware pull requests |
 | Needs in the firmware | It builds on the desktop, has a working serial port, and has a few generic, opt-in extension points (`KICK_SERIAL_DEVICE`, `KICK_TEST_CONTROL`, `KICK_AUDIO_PROBE`, ...) | A working serial port |
-| State | works on macOS; Linux desktop not tried | works on macOS (Apple Silicon, hvf; TCG too); Linux hosts not tried |
+| State | works on macOS and Windows 11; Linux desktop not tried | works on macOS (Apple Silicon, hvf; TCG too); Linux hosts not tried |
 
 ### The screen: embedded or in its own window
 
@@ -421,7 +447,7 @@ another 10 minutes after the build.
 
 Tagged releases (`panel-v*`) carry the panel for macOS arm64 (`KickEm.app`), Linux x86_64 and
 Linux arm64 (`kickem-panel`)
-(`.github/workflows/panel.yml`; no Windows build yet, because the transports are POSIX). Use a
+(`.github/workflows/panel.yml`; no Windows build yet; `kickem` builds the panel there). Use a
 release to drive a VM's or a unit's serial port without building anything; `kickem` itself always
 builds the panel from the firmware ref it runs, so a fork that changes the protocol is followed.
 Each archive has `BUILD-INFO.txt` with the firmware commit its protocol headers came from.

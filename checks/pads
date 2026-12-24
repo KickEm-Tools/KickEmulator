@@ -60,7 +60,7 @@ trap stop_emulator EXIT
 trap 'exit 1' INT TERM
 KICK_LOG_NOTES=1 KICK_AUDIO_INPUT=silence start_emulator
 "$C" press PUSH >/dev/null                            # Projects: load the Starter Kit
-wait_loaded 'Project: loaded .*/Starter Kit' 2 || { echo "FAIL  Starter Kit did not load"; exit 1; }
+wait_loaded 'Project: loaded .*[/\\]Starter Kit' 2 || { echo "FAIL  Starter Kit did not load"; exit 1; }
 shot 00-main
 
 #### Banks A-D, E-H ##########################################################################

@@ -5,10 +5,18 @@
 #   cmake -S . -B build [-DKICKEM_FIRMWARE_URL=<url>] [-DKICKEM_FIRMWARE_REF=<ref>]
 #   cmake -S . -B build -DKICKEM_FIRMWARE_DIR=<local 0700-AAM checkout>
 #
+# On Windows add -G Ninja and run it in an "x64 Native Tools" prompt (kickem does both itself).
 # On macOS export MACOSX_DEPLOYMENT_TARGET=12.0 first (the firmware's JUCE needs it).
 cmake_minimum_required(VERSION 3.22)
 
 project(KickEmulator VERSION 0.1.0 LANGUAGES C CXX)
+
+if(MSVC)
+    # The C++ runtime in the program itself: it then runs on Windows 10 without a redistributable.
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
+    add_compile_options(/utf-8)
+endif()
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

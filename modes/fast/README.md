@@ -1,6 +1,6 @@
 # modes/fast/: the fork's desktop app against the panel
 
-Fast mode builds the fork's `Kick` app for the desktop (macOS; Linux not yet tried) from the
+Fast mode builds the fork's `Kick` app for the desktop (macOS and Windows; Linux not yet tried) from the
 fork's own source, connects it to the panel over a pty, and runs it on your machine: quick
 rebuilds, a debugger, scripted checks. It lives in the launcher, `./kickem run --mode fast` (the
 default), which does this:

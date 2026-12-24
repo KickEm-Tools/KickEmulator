@@ -49,7 +49,7 @@ trap stop_emulator EXIT
 trap 'exit 1' INT TERM
 KICK_LOG_NOTES=1 KICK_AUDIO_INPUT=silence start_emulator
 key PUSH                                            # Projects: load "Starter Kit" (first tile)
-wait_loaded 'Project: loaded .*/Starter Kit' 2 || { echo "FAIL  Starter Kit did not load"; exit 1; }
+wait_loaded 'Project: loaded .*[/\\]Starter Kit' 2 || { echo "FAIL  Starter Kit did not load"; exit 1; }
 
 #### A: levels, STOP / PLAY / PLAY START ###################################################
 mark pad1; key "Pad 1"; sleep 1.5

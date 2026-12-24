@@ -10,7 +10,7 @@
     ./kickem status
 
 fetch clones or updates REF of URL into the cache ($KICKEM_CACHE, else $XDG_CACHE_HOME/kickem,
-else ~/.cache/kickem) and prints the checkout's path and commit. REF is a branch, a tag or a full
+else ~/.cache/kickem, on Windows %LOCALAPPDATA%\\kickem) and prints the checkout's path and commit. REF is a branch, a tag or a full
 commit SHA. URL may also be a local repository path.
 
 build fetches, checks that the ref has what fast mode needs, configures and builds the fork's
@@ -18,7 +18,7 @@ desktop `Kick` app and the panel (against that ref's protocol headers), and inst
 Kit into the app's data paths. CPM downloads (JUCE) go to $CPM_SOURCE_CACHE, else
 <cache>/cpm.
 
-run (fast mode) builds, takes the machine-wide lock, starts the panel on a pseudo-terminal and
+run (fast mode) builds, takes the machine-wide lock, starts the panel on a pseudo-terminal (a named pipe on Windows) and
 `Kick` from its build directory with KICK_SERIAL_DEVICE=<pty>, KICK_TEST_CONTROL=<file> and
 KICK_AUDIO_INPUT=silence (unless set), and waits for the control-surface handshake in both
 logs. In the foreground it runs until either program exits or Ctrl-C, then stops both.
@@ -33,7 +33,8 @@ QEMU's VNC server on a unix socket, and no QEMU window. --screen window: the app
 (fast) or QEMU's display with --display (vm), as before.
 
 Only one emulator (or in-tree KT_KickEM simulator, or plain Kick) runs per machine. run holds a
-lock directory ($KICKEM_LOCK, default /tmp/kt_kickem.lock, the same lock and format as the
+lock directory ($KICKEM_LOCK, default /tmp/kt_kickem.lock,
+on Windows kt_kickem.lock in %TEMP%, the same lock and format as the
 in-tree sim_launch.sh: a directory holding the owner's pid, which is the running app's pid once
 it is started; a dead owner's lock is reclaimed) and waits up to $KICKEM_LOCK_WAIT seconds
 (default 1800) for another instance to quit. It also waits while a Kick or KT_KickEM process
@@ -51,7 +52,6 @@ Python 3.8+ standard library only.
 import argparse
 import contextlib
 import datetime
-import fcntl
 import hashlib
 import json
 import os
@@ -65,7 +65,9 @@ import sys
 import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "cli"))
+import kickem_platform as plat  # noqa: E402
 import kickem_ui  # noqa: E402
+from kickem_platform import IS_WINDOWS, alive  # noqa: E402
 from kickem_ui import Failed, parse_build, parse_git  # noqa: E402
 
 UI = kickem_ui.UI()
@@ -117,8 +119,7 @@ def short_url(url):
 def cache_dir():
     if os.environ.get("KICKEM_CACHE"):
         return os.path.abspath(os.path.expanduser(os.environ["KICKEM_CACHE"]))
-    base = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
-    return os.path.join(base, "kickem")
+    return os.path.join(plat.cache_base(), "kickem")
 
 
 def cpm_cache():
@@ -127,11 +128,26 @@ def cpm_cache():
     return os.path.join(cache_dir(), "cpm")
 
 
-def git(*args, cwd=None, capture=False):
-    cmd = ["git"] + list(args)
+def git_env(env=None):
+    """The environment for git and for what runs git (CMake's CPM). On Windows the checkouts keep
+    the repositories' LF line endings whatever the user's git is set to, because the patches (ours
+    and the firmware's for JUCE) are LF, and paths may be longer than 260 characters."""
+    env = dict(os.environ if env is None else env)
+    if IS_WINDOWS:
+        n = int(env.get("GIT_CONFIG_COUNT") or 0)
+        for k, v in (("core.autocrlf", "false"), ("core.eol", "lf"), ("core.longpaths", "true")):
+            env["GIT_CONFIG_KEY_%d" % n], env["GIT_CONFIG_VALUE_%d" % n] = k, v
+            n += 1
+        env["GIT_CONFIG_COUNT"] = str(n)
+    return env
+
+
+def git(*args, cwd=None, capture=False, env=None):
+    cmd, env = ["git"] + list(args), git_env(env)
     if capture:
-        return subprocess.run(cmd, cwd=cwd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True).stdout.strip()
-    subprocess.run(cmd, cwd=cwd, check=True)
+        return subprocess.run(cmd, cwd=cwd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                              encoding="utf-8", errors="replace", env=env).stdout.strip()
+    subprocess.run(cmd, cwd=cwd, check=True, env=env)
     return ""
 
 
@@ -144,7 +160,8 @@ def normalise_firmware(url):
     if url.startswith("-"):
         die("--firmware must be a URL or a path, not %r" % url, 2)
     if os.path.isdir(os.path.expanduser(url)):
-        return "file://" + os.path.abspath(os.path.expanduser(url))  # file:// so --depth works
+        path = os.path.abspath(os.path.expanduser(url))
+        return ("file:///" + path.replace(os.sep, "/")) if IS_WINDOWS else "file://" + path  # file:// so --depth works
     return url
 
 
@@ -179,11 +196,58 @@ def file_lock(path):
     """Serialises fetches and builds of the same checkout (they do not need the machine-wide lock)."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w") as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
+        plat.lock_file(f)
         try:
             yield
         finally:
-            fcntl.flock(f, fcntl.LOCK_UN)
+            plat.unlock_file(f)
+
+
+# --- Firmware patches for Windows ---------------------------------------------------------------
+PATCHES = os.path.join(ROOT, "patches", "firmware")
+PATCH_MARKER = ("Kick/modules/3rdParty/juce_serialport/juce_serialport.h", "JUCE_SERIALPORT_WINDOWS")
+
+
+def patch_files():
+    return sorted(os.path.join(PATCHES, f) for f in os.listdir(PATCHES) if f.endswith(".patch")) if IS_WINDOWS else []
+
+
+def patches_id():
+    h = hashlib.sha1()
+    for p in patch_files():
+        with open(p, "rb") as f:
+            h.update(f.read().replace(b"\r\n", b"\n"))
+    return h.hexdigest()
+
+
+def fetch_info(path):
+    try:
+        with open(os.path.join(path, ".git", "kickem-fetch.json")) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def apply_patches(path, commit, log):
+    """Windows: puts patches/firmware/*.patch on top of COMMIT as a commit of the cached checkout, so
+    the tree is clean and local edits are still noticed. A ref with a Windows serial port of its
+    own is left alone. Returns the patched commit, or None."""
+    if not patch_files() or has_marker(os.path.join(path, PATCH_MARKER[0]), PATCH_MARKER[1]):
+        return None
+    try:
+        run_logged(["git", "apply", "--index", "--whitespace=nowarn"] + patch_files(), log, cwd=path, env=git_env(), quiet_fail=True)
+    except Failed:
+        warn("the Windows patches (%s) do not apply to this ref; fast mode needs them. Rebase the ref onto a recent "
+             "KickEm-Tools/0700-AAM main, or port the patches into it" % PATCHES)
+        return None
+    who = {"GIT_AUTHOR_NAME": "kickem", "GIT_AUTHOR_EMAIL": "kickem@localhost", "GIT_COMMITTER_NAME": "kickem",
+           "GIT_COMMITTER_EMAIL": "kickem@localhost"}
+    tree = git("write-tree", cwd=path, capture=True)
+    patched = git("commit-tree", tree, "-p", commit, "-m", "KickEmulator: patches/firmware for Windows", cwd=path,
+                  capture=True, env=dict(os.environ, **who))
+    git("reset", "--quiet", "--soft", patched, cwd=path)
+    say("applied %s" % ", ".join(os.path.basename(p) for p in patch_files()))
+    return patched
 
 
 def fetch(url, ref, force=False):
@@ -200,7 +264,7 @@ def fetch(url, ref, force=False):
         if fresh:
             say("fetching %s %s into %s" % (url, ref, path))
             if os.path.exists(path):
-                shutil.rmtree(path)  # a half-made checkout from an interrupted fetch
+                plat.rmtree(path)  # a half-made checkout from an interrupted fetch
             os.makedirs(path)
             git("init", "--quiet", path)
             git("remote", "add", "origin", url, cwd=path)
@@ -214,18 +278,25 @@ def fetch(url, ref, force=False):
         try:
             # Works for a branch, a tag or a full commit SHA alike; --depth 1 keeps it small.
             run_logged(["git", "fetch", "--progress", "--depth", "1", "--no-tags", "origin", ref], log, cwd=path,
-                       quiet_fail=True)
+                       env=git_env(), quiet_fail=True)
         except Failed:
             if fresh:
-                shutil.rmtree(path, ignore_errors=True)
+                with contextlib.suppress(OSError):
+                    plat.rmtree(path)
             die("cannot fetch %s from %s" % (ref, url), log=log)
-        git("checkout", "--quiet", "--force", "--detach", "FETCH_HEAD", cwd=path)
-        commit = git("rev-parse", "HEAD", cwd=path, capture=True)
-        subject = git("log", "-1", "--format=%s", cwd=path, capture=True)
+        commit = git("rev-parse", "FETCH_HEAD^{commit}", cwd=path, capture=True)
+        old = {} if fresh else fetch_info(path)
+        if (IS_WINDOWS and not force and old.get("commit") == commit and old.get("patched") and old.get("patches") == patches_id()
+                and git("rev-parse", "HEAD", cwd=path, capture=True) == old["patched"]):
+            patched = old["patched"]  # nothing new: leave the files, and so the build, as they are
+        else:
+            git("checkout", "--quiet", "--force", "--detach", "FETCH_HEAD", cwd=path)
+            patched = apply_patches(path, commit, log)
+        subject = git("log", "-1", "--format=%s", commit, cwd=path, capture=True)
         with open(os.path.join(path, ".git", "kickem-fetch.json"), "w") as f:
-            json.dump({"url": url, "ref": ref, "commit": commit,
+            json.dump({"url": url, "ref": ref, "commit": commit, "patched": patched, "patches": patches_id() if patched else None,
                        "fetched": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")}, f, indent=2)
-        s.done("(%s)" % commit[:8])
+        s.done("(%s%s)" % (commit[:8], ", patched for Windows" if patched else ""))
     show = UI.command == "fetch"
     UI.out("firmware  %s" % url, show)
     UI.out("ref       %s" % ref, show)
@@ -275,8 +346,9 @@ def screen_socket(d, name="screen.sock"):
     """A unix socket path for the run (sun_path holds 104 bytes on macOS, 108 on Linux)."""
     p = os.path.join(d, name)
     if len(p.encode()) > 100:
-        p = "/tmp/kickem-%d-%s-%s" % (os.getuid(), hashlib.sha1(d.encode()).hexdigest()[:10], name)
-    if os.path.exists(p) or os.path.islink(p):
+        user = "u" if IS_WINDOWS else str(os.getuid())
+        p = os.path.join(plat.temp_dir(), "kickem-%s-%s-%s" % (user, hashlib.sha1(d.encode()).hexdigest()[:10], name))
+    if os.path.lexists(p):
         os.remove(p)
     return p
 
@@ -284,6 +356,9 @@ def screen_socket(d, name="screen.sock"):
 def preflight(src, ignore=False):
     """Says what the ref lacks for fast mode; stops when something required is missing."""
     missing_required = []
+    if IS_WINDOWS and not has_marker(os.path.join(src, PATCH_MARKER[0]), PATCH_MARKER[1]):
+        warn("MISSING: this ref has no serial port for Windows, and patches/firmware was not applied to it")
+        missing_required.append("the Windows patches in patches/firmware")
     for what, rel, marker, branch, required in NEEDS:
         if not has_marker(os.path.join(src, rel), marker):
             warn("%s: this ref lacks %s (%s in %s; KickEm-Tools/0700-AAM branch %s)"
@@ -301,7 +376,34 @@ def build_env():
     if IS_MAC:
         env.setdefault("MACOSX_DEPLOYMENT_TARGET", "12.0")  # JUCE's nested juceaide build needs it
     env["CPM_SOURCE_CACHE"] = cpm_cache()
+    if IS_WINDOWS:
+        global _MSVC_ENV
+        if _MSVC_ENV is None:
+            try:
+                _MSVC_ENV = plat.msvc_env(env)
+            except plat.NoCompiler as e:
+                die(str(e))
+        env = git_env(_MSVC_ENV)
+        env["CPM_SOURCE_CACHE"] = cpm_cache()
     return env
+
+
+_MSVC_ENV = None
+
+
+def cmake(env):
+    """The cmake to start: Windows looks a program up in kickem's own PATH, not in ENV's."""
+    return shutil.which("cmake", path=env.get("PATH")) or "cmake"
+
+
+def generator():
+    """Ninja on Windows, where the default would be a multi-configuration Visual Studio solution."""
+    return ["-G", "Ninja"] if IS_WINDOWS else []
+
+
+def cmake_path(path):
+    """PATH for a -D option: CMake reads a backslash as an escape."""
+    return path.replace("\\", "/") if IS_WINDOWS else path
 
 
 def run_logged(cmd, log, cwd=None, env=None, quiet_fail=False):
@@ -324,6 +426,8 @@ def jobs():
 def kick_app(kick_build):
     if IS_MAC:
         return os.path.join(kick_build, "Kick.app", "Contents", "MacOS", "Kick")
+    if IS_WINDOWS:
+        return os.path.join(kick_build, "Kick.exe")
     for c in ("apps/kick/Kick_artefacts/Release/Kick", "apps/kick/Kick_artefacts/Kick"):
         if os.path.exists(os.path.join(kick_build, c)):
             return os.path.join(kick_build, c)
@@ -335,7 +439,7 @@ def panel_app(panel_build):
     regular app (Dock, Command-Tab, its name and icon); elsewhere a plain executable."""
     if IS_MAC:
         return os.path.join(panel_build, "panel", "KickEm.app", "Contents", "MacOS", "KickEm")
-    return os.path.join(panel_build, "panel", "kickem-panel")
+    return os.path.join(panel_build, "panel", "kickem-panel.exe" if IS_WINDOWS else "kickem-panel")
 
 
 def juce_tag(src):
@@ -407,8 +511,13 @@ class CompileProgress:
 
     def __init__(self, build_dir):
         self.dir, self.t0, self.started, self.done, self.pct = build_dir, time.time(), 0, 0, ""
+        self.ninja = ""
 
     def parse(self, line):
+        m = re.match(r"^\[(\d+)/(\d+)\] ", line)
+        if m:  # Ninja counts what is done
+            self.ninja = "[%s/%s] compiled" % m.groups()
+            self.started = max(self.started, int(m.group(1)))
         if re.match(r"^\[\s*\d+%\] Building ", line):
             self.started += 1
         m = re.match(r"^\[\s*(\d+)%\] Linking ", line)
@@ -417,6 +526,8 @@ class CompileProgress:
         return self.text()
 
     def poll(self):
+        if self.ninja:
+            return self.ninja
         n = 0
         for d, _, files in os.walk(self.dir):
             for f in files:
@@ -430,6 +541,8 @@ class CompileProgress:
         return self.text()
 
     def text(self):
+        if self.ninja:
+            return self.ninja
         if self.pct == "linking":
             return "[%d/%d] linking" % (self.started, self.started)
         if not self.started:
@@ -441,11 +554,11 @@ def build_firmware(src, kick_build, log):
     env = build_env()
     os.makedirs(kick_build, exist_ok=True)
     if not os.path.exists(os.path.join(kick_build, "CMakeCache.txt")):
-        configure_step("Configure Kick", ["cmake", "-S", os.path.join(src, "Kick"), "-B", kick_build, "-DCMAKE_BUILD_TYPE=Release",
-                                          "-DTIMESTAMP=OFF", "-DCPM_SOURCE_CACHE=" + env["CPM_SOURCE_CACHE"]], log, env, src)
+        configure_step("Configure Kick", [cmake(env)] + generator() + ["-S", os.path.join(src, "Kick"), "-B", kick_build, "-DCMAKE_BUILD_TYPE=Release",
+                                          "-DTIMESTAMP=OFF", "-DCPM_SOURCE_CACHE=" + cmake_path(env["CPM_SOURCE_CACHE"])], log, env, src)
     cp = CompileProgress(kick_build)
     with UI.step("Build Kick", log=log, parse=cp.parse, poll=cp.poll) as st:
-        run_logged(["cmake", "--build", kick_build, "--target", "Kick", "-j", jobs()], log, env=env)
+        run_logged([cmake(env), "--build", kick_build, "--target", "Kick", "-j", jobs()], log, env=env)
         st.done("%d files compiled" % cp.started if cp.started else "up to date")
         if not os.path.exists(kick_app(kick_build)):
             die("the build finished but %s is missing" % kick_app(kick_build))
@@ -455,12 +568,12 @@ def build_panel(src, panel_build, log):
     env = build_env()
     os.makedirs(panel_build, exist_ok=True)
     if not os.path.exists(os.path.join(panel_build, "CMakeCache.txt")):
-        configure_step("Configure panel", ["cmake", "-S", ROOT, "-B", panel_build, "-DCMAKE_BUILD_TYPE=Release",
-                                           "-DKICKEM_FIRMWARE_DIR=" + src, "-DKICKEM_PROTOCOL_JUCE=juce",
-                                           "-DCPM_SOURCE_CACHE=" + env["CPM_SOURCE_CACHE"]], log, env, src)
+        configure_step("Configure panel", [cmake(env)] + generator() + ["-S", ROOT, "-B", panel_build, "-DCMAKE_BUILD_TYPE=Release",
+                                           "-DKICKEM_FIRMWARE_DIR=" + cmake_path(src), "-DKICKEM_PROTOCOL_JUCE=juce",
+                                           "-DCPM_SOURCE_CACHE=" + cmake_path(env["CPM_SOURCE_CACHE"])], log, env, src)
     cp = CompileProgress(panel_build)
     with UI.step("Build panel", log=log, parse=cp.parse, poll=cp.poll) as st:
-        run_logged(["cmake", "--build", panel_build, "--target", "kickem-panel", "-j", jobs()], log, env=env)
+        run_logged([cmake(env), "--build", panel_build, "--target", "kickem-panel", "-j", jobs()], log, env=env)
         if not os.path.exists(panel_app(panel_build)):
             die("the build finished but %s is missing" % panel_app(panel_build))
         st.done(("%d files compiled" % cp.started if cp.started else "up to date") + (", KickEm.app" if IS_MAC else ""))
@@ -488,14 +601,16 @@ def install_content(src, kick_build, fresh=False):
             if os.path.isdir(os.path.join(src, "Kick", d)):
                 shutil.copytree(os.path.join(src, "Kick", d), os.path.join(kick_build, d))
         shutil.rmtree(os.path.join(kick_build, "prefs"), ignore_errors=True)
-    for dst in ("assets/StarterKit", "data/samplesKick/StarterKit"):
+    # Where the app looks for samples: Kick/modules/common/source/kick_paths.cpp.
+    samples = "samples/StarterKit" if IS_WINDOWS else "data/samplesKick/StarterKit"
+    for dst in ("assets/StarterKit", samples):
         copytree(os.path.join(kit, "samples"), os.path.join(kick_build, dst))
     copytree(os.path.join(kit, "demos", "Starter Kit"), os.path.join(kick_build, "demos", "Starter Kit"))
     os.makedirs(os.path.join(kick_build, "assets", "Default", "recent_project"), exist_ok=True)
     shutil.copy2(os.path.join(kit, "recent_project", "Starter Kit.png"),
                  os.path.join(kick_build, "assets", "Default", "recent_project", "Starter Kit.png"))
-    say("Starter Kit installed into %s (assets/StarterKit, data/samplesKick/StarterKit, demos/Starter Kit, "
-        "assets/Default/recent_project)%s" % (kick_build, "; demos, templates and prefs fresh" if fresh else ""))
+    say("Starter Kit installed into %s (assets/StarterKit, %s, demos/Starter Kit, "
+        "assets/Default/recent_project)%s" % (kick_build, samples, "; demos, templates and prefs fresh" if fresh else ""))
     UI.line("ok", "Install Starter Kit", "demos, templates and prefs fresh" if fresh else "")
 
 
@@ -506,7 +621,9 @@ def use_checkout(url, ref):
     path = checkout_dir(url, ref)
     if not os.path.isdir(os.path.join(path, ".git")):
         die("--no-fetch: no checkout of %s %s yet in %s; run without --no-fetch once" % (url, ref, path))
-    commit = git("rev-parse", "HEAD", cwd=path, capture=True)
+    commit, info = git("rev-parse", "HEAD", cwd=path, capture=True), fetch_info(path)
+    if info.get("patched") == commit:
+        commit = info["commit"]  # the fetched one, under the Windows patches
     dirty = git("status", "--porcelain", "--untracked-files=no", cwd=path, capture=True)
     if dirty:
         commit += "+local"
@@ -569,20 +686,8 @@ def build(a):
 
 
 # --- Machine-wide lock (same lock and format as sim_launch.sh) -------------------------------
-LOCK = os.environ.get("KICKEM_LOCK") or os.environ.get("KICK_SIM_LOCK") or "/tmp/kt_kickem.lock"
+LOCK = os.environ.get("KICKEM_LOCK") or os.environ.get("KICK_SIM_LOCK") or os.path.join(plat.temp_dir(), "kt_kickem.lock")
 APP_NAMES = ("Kick", "KT_KickEM")
-
-
-def alive(pid):
-    if not pid:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
 
 
 def lock_owner():
@@ -595,14 +700,7 @@ def lock_owner():
 
 def running_apps():
     """Pids of Kick / KT_KickEM processes on this machine (the app allows one instance)."""
-    pids = []
-    for name in APP_NAMES:
-        try:
-            out = subprocess.run(["pgrep", "-x", name], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).stdout
-        except FileNotFoundError:
-            return []
-        pids += [int(p) for p in out.split()]
-    return pids
+    return [p for name in APP_NAMES for p in plat.pids_named(name)]
 
 
 def acquire_lock(wait=None):
@@ -713,6 +811,8 @@ EXITED = {}  # pid -> wait status, for the children reaped here
 
 
 def reap(pid):
+    if IS_WINDOWS:
+        return  # no zombies there
     try:
         p, status = os.waitpid(pid, os.WNOHANG)
         if p == pid:
@@ -739,7 +839,7 @@ def stop_pid(pid, name, timeout=10.0):
     if not alive(pid):
         return
     try:
-        os.kill(pid, signal.SIGTERM)
+        plat.terminate(pid)
     except ProcessLookupError:
         return
     end = time.monotonic() + timeout
@@ -750,13 +850,18 @@ def stop_pid(pid, name, timeout=10.0):
         time.sleep(0.1)
     say("%s (pid %d) did not quit; killing it" % (name, pid))
     try:
-        os.kill(pid, signal.SIGKILL)
+        plat.terminate(pid, force=True)
     except ProcessLookupError:
         pass
     reap(pid)
 
 
 def remove_socket(p):
+    if IS_WINDOWS:  # a reparse point to Python, which it can only delete
+        with contextlib.suppress(OSError):
+            if p and p.endswith(".sock"):
+                os.remove(p)
+        return
     try:
         if p and stat.S_ISSOCK(os.lstat(p).st_mode):
             os.remove(p)
@@ -821,6 +926,8 @@ def cmd_run(a):
     if UI.fancy:
         note("mode %s: %s" % (a.mode, CANNOT_TELL[a.mode]))
     if a.mode == "vm":
+        if IS_WINDOWS:
+            die("--mode vm (faithful mode) does not run on Windows yet; use fast mode, or run kickem in a Linux environment", 3)
         return cmd_run_vm(a)
     t_start = time.monotonic()
     path, commit, url, kick_build, panel_build = build(a)
@@ -864,7 +971,7 @@ def cmd_run(a):
         UI.follow(panel_log)
         with open(panel_log, "w") as lf:
             panel = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                                     cwd=d, start_new_session=True)
+                                     cwd=d, **plat.detached())
         started.append((panel.pid, "panel"))
         set_lock_owner(panel.pid)
         m = wait_step("Start panel", panel_log, r"SimSerial: (?:listening on|connected to|opened) (\S+)", 20, [panel.pid],
@@ -893,7 +1000,7 @@ def cmd_run(a):
         t_kick = time.monotonic()
         with open(kick_log, "w") as lf:
             kick = subprocess.Popen([app], stdout=lf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                                    cwd=kick_build, env=env, start_new_session=True)
+                                    cwd=kick_build, env=env, **plat.detached())
         started.append((kick.pid, "Kick"))
         set_lock_owner(kick.pid)
         st = {"mode": a.mode, "firmware": url, "ref": a.ref, "commit": commit, "kick_build": kick_build,
@@ -1112,7 +1219,7 @@ def cmd_run_vm(a):
         say("starting the panel on the VM's serial port: " + " ".join(shlex.quote(c) for c in cmd))
         with open(panel_log, "w") as lf:
             panel = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                                     cwd=d, start_new_session=True)
+                                     cwd=d, **plat.detached())
         started.append((panel.pid, "panel"))
         wait_step("Start panel", panel_log, r"SimSerial: (?:listening on|connected to|opened) (\S+)", 40, [panel.pid],
                   "the panel did not open %s, see %s" % (transport, panel_log),
@@ -1219,6 +1326,7 @@ def cmd_status(a):
 
 
 def main(argv=None):
+    plat.utf8_output()
     p = argparse.ArgumentParser(prog="kickem", description="Run a Kick firmware fork against the emulated front panel.")
     sub = p.add_subparsers(dest="command", required=True)
 
@@ -1255,7 +1363,8 @@ def main(argv=None):
     r.add_argument("--detach", action="store_true", help="return once the handshake is LIVE; stop with `kickem stop`")
     r.add_argument("--probe", metavar="FILE.wav", help="KICK_AUDIO_PROBE: write the master output there, log AudioProbe: lines")
     r.add_argument("--throttle", type=int, nargs="?", const=230400, default=0, metavar="BAUD", help="pace the panel's link at the unit's UART rate (default 230400)")
-    r.add_argument("--transport", default="pty", help="panel transport: pty, tcp:HOST:PORT, serial:DEV[@BAUD] (default: pty)")
+    r.add_argument("--transport", default="pipe" if IS_WINDOWS else "pty",
+                   help="panel transport: pty (macOS, Linux), pipe (Windows), tcp:HOST:PORT, serial:DEV[@BAUD] (default: %(default)s)")
     r.add_argument("--screen", choices=("embedded", "window"), default="embedded",
                    help="embedded: the Kick screen inside the panel, clickable; window: the app's own window / QEMU's display (default: %(default)s)")
     r.add_argument("--out", help="directory for the run's logs, control files and state (default: <cache>/run)")

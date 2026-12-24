@@ -78,9 +78,11 @@ case_done() {   # case_done NAME PASS_CONDITION_TEXT DETAIL: alive, then a key
 
 trap stop_emulator EXIT
 trap 'exit 1' INT TERM
-KICK_AUDIO_INPUT=silence start_emulator --transport "pty:$RUN/ttyKick"
+LINK_SPEC="pty:$RUN/ttyKick"
+[ -n "${ON_WINDOWS:-}" ] && LINK_SPEC="pipe:kickem-serial-faults"   # the name stays over close + reopen
+KICK_AUDIO_INPUT=silence start_emulator --transport "$LINK_SPEC"
 "$CTL" press PUSH >/dev/null
-wait_loaded 'Project: loaded .*/Starter Kit' 2 || { echo "FAIL  Starter Kit did not load"; exit 1; }
+wait_loaded 'Project: loaded .*[/\\]Starter Kit' 2 || { echo "FAIL  Starter Kit did not load"; exit 1; }
 echo "   link: $(sed -n 's/^SimSerial: listening on //p' "$PLOG" | head -1) -> $(readlink "$RUN/ttyKick")"
 key_works baseline
 [ "$K" = yes ] && res PASS baseline "BANK key LED comes back before any fault" || res FAIL baseline "no LED for a BANK key even before the faults"

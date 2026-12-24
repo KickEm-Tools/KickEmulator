@@ -41,6 +41,12 @@ try:
     import termios
 except ImportError:  # not a POSIX terminal: no keys, the rest works
     termios = None
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
+
+from kickem_platform import enable_ansi
 
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 OK, FAIL, WARN, DOT = "✔", "✘", "!", "·"
@@ -205,6 +211,8 @@ class UI:
         self._stop = threading.Event()
         self._threads = []
         self._saved_fds = None
+        self._saved_std = None
+        self._restore_ansi = None
         self._frame = 0
         self._started = False
 
@@ -216,6 +224,9 @@ class UI:
         self.verbose = verbose
         self.details = verbose
         self.stdout_tty = _isatty(sys.stdout)
+        if tty:
+            self._restore_ansi = enable_ansi()
+            atexit.register(self._restore_ansi)
 
     def start(self, log_path=None):
         """Starts the compact view (fancy) or, in plain mode with --verbose, the log streamer."""
@@ -236,13 +247,17 @@ class UI:
                 os.dup2(fd, 2)
                 os.close(fd)
                 self._saved_fds = saved
+                if msvcrt:  # Python's console streams write to the console itself, not to fd 1 and 2
+                    self._saved_std = (sys.stdout, sys.stderr)
+                    sys.stdout, sys.stderr = (open(n, "w", buffering=1, encoding="utf-8", errors="replace", closefd=False)
+                                              for n in (1, 2))
                 self.follow(log_path, "")
             self._keys_on()
             self._write("\x1b[?25l")
         if self.fancy and signal.getsignal(signal.SIGINT) == signal.SIG_IGN:
             signal.signal(signal.SIGINT, signal.default_int_handler)  # the footer promises Ctrl-C stops
         atexit.register(self.stop)
-        for sig in (signal.SIGTERM, signal.SIGHUP):
+        for sig in (signal.SIGTERM, getattr(signal, "SIGHUP", signal.SIGTERM)):
             try:
                 if signal.getsignal(sig) in (signal.SIG_DFL, None):
                     signal.signal(sig, _raise_exit)
@@ -275,6 +290,9 @@ class UI:
             for fd in self._saved_fds:
                 os.close(fd)
             self._saved_fds = None
+            if self._saved_std:
+                sys.stdout, sys.stderr = self._saved_std
+                self._saved_std = None
             try:
                 self.term.flush()
                 self.term_out.flush()
@@ -283,7 +301,12 @@ class UI:
 
     # --- Keys ----------------------------------------------------------------------------------
     def _keys_on(self):
-        if termios is None or not _isatty(sys.stdin):
+        if not _isatty(sys.stdin):
+            return
+        if msvcrt:
+            self.keys = True  # read with msvcrt, which needs no terminal mode
+            return
+        if termios is None:
             return
         fd = sys.stdin.fileno()
         try:
@@ -309,6 +332,11 @@ class UI:
 
     def _read_keys(self):
         if not self.keys:
+            return
+        if msvcrt:
+            while msvcrt.kbhit():
+                if msvcrt.getwch().encode("utf-8", "replace") in KEY_DETAILS:
+                    self.toggle_details()
             return
         fd = sys.stdin.fileno()
         try:

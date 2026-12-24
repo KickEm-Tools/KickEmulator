@@ -1,179 +1,59 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //
-// pty, tcp and serial transports (POSIX). Readiness is waited for with select(), which works on
-// pseudo-terminals on macOS as well as Linux.
-#include "Transport.h"
+// What the transports share, and the tcp transport. The pty and serial transports are in
+// TransportPosix.cpp, the pipe and serial transports for Windows in TransportWindows.cpp.
+#include "Sockets.h"
+
+#include "TransportBackends.h"
 
 #include <algorithm>
 #include <cerrno>
 #include <cstdlib>
-#include <cstring>
 #include <thread>
-
-#include <fcntl.h>
-#include <netdb.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <sys/select.h>
-#include <sys/socket.h>
-#include <sys/types.h>
-#include <termios.h>
-#include <unistd.h>
 
 namespace kickem
 {
     namespace
     {
-        std::string err( const std::string& What ) { return What + ": " + std::strerror( errno ); }
-
-        /// Waits until Fd is readable (Write false) or writable (Write true). 1 = ready, 0 = timeout, -1 = error.
-        int waitFd( int Fd, bool Write, int TimeoutMs )
+        std::string gaiText( int Code )
         {
-            fd_set set;
-            FD_ZERO( &set );
-            FD_SET( Fd, &set );
-            timeval tv{ TimeoutMs / 1000, ( TimeoutMs % 1000 ) * 1000 };
-            for( ;; )
-            {
-                const int r = ::select( Fd + 1, Write ? nullptr : &set, Write ? &set : nullptr, nullptr, TimeoutMs < 0 ? nullptr : &tv );
-                if( r < 0 && errno == EINTR )
-                    continue;
-                return r < 0 ? -1 : ( r > 0 ? 1 : 0 );
-            }
-        }
-
-        bool setRaw( int Fd, speed_t Speed, std::string& Error )
-        {
-            termios t{};
-            if( ::tcgetattr( Fd, &t ) != 0 )
-            {
-                Error = err( "tcgetattr" );
-                return false;
-            }
-            ::cfmakeraw( &t );
-            t.c_cflag |= CLOCAL | CREAD;
-            t.c_cflag &= ~( CSTOPB | PARENB | CSIZE );
-            t.c_cflag |= CS8;
-#ifdef CRTSCTS
-            t.c_cflag &= ~CRTSCTS;
+#if defined( _WIN32 )
+            return net::errorText( Code ); // gai_strerror is not thread-safe there
+#else
+            return ::gai_strerror( Code );
 #endif
-            t.c_cc[VMIN]  = 0;
-            t.c_cc[VTIME] = 0;
-            if( Speed != 0 )
-            {
-                ::cfsetispeed( &t, Speed );
-                ::cfsetospeed( &t, Speed );
-            }
-            if( ::tcsetattr( Fd, TCSANOW, &t ) != 0 )
-            {
-                Error = err( "tcsetattr" );
-                return false;
-            }
-            return true;
         }
 
-        /// Writes everything to a non-blocking Fd, waiting while it is full (up to 2 s per stall).
-        bool writeFd( int Fd, const std::uint8_t* Data, std::size_t Size )
+        /// Writes everything to a non-blocking socket, waiting while it is full (up to 2 s per
+        /// stall). The caller logs errno, which Winsock does not set.
+        bool writeSocket( int Fd, const std::uint8_t* Data, std::size_t Size )
         {
             while( Size > 0 )
             {
-                const auto n = ::write( Fd, Data, Size );
+                const int n = net::transmit( Fd, Data, Size );
                 if( n > 0 )
                 {
                     Data += n;
                     Size -= (std::size_t)n;
                     continue;
                 }
-                if( n < 0 && errno == EINTR )
+                const int e = net::lastError();
+                if( n < 0 && net::interrupted( e ) )
                     continue;
-                if( n < 0 && ( errno == EAGAIN || errno == EWOULDBLOCK ) )
+                if( n < 0 && net::wouldBlock( e ) )
                 {
-                    if( waitFd( Fd, true, 2000 ) == 1 )
+                    if( net::waitReady( Fd, true, 2000 ) == 1 )
                         continue;
                     errno = ETIMEDOUT;
+                    return false;
                 }
+#if defined( _WIN32 )
+                errno = ECONNRESET;
+#endif
                 return false;
             }
             return true;
         }
-
-        //==========================================================================================
-        /// A new pseudo-terminal. The panel keeps the master side and also holds the slave side
-        /// open (in raw mode, so the app's first bytes are not echoed), so the master never sees a
-        /// hang-up when the app closes or restarts: the app can reconnect to the same path.
-        class PtyTransport : public Transport
-        {
-        public:
-            explicit PtyTransport( std::string Link )
-                : link( std::move( Link ) ) {}
-            ~PtyTransport() override { close(); }
-
-            bool open( std::string& Error ) override
-            {
-                master = ::posix_openpt( O_RDWR | O_NOCTTY );
-                if( master < 0 )
-                    return Error = err( "posix_openpt" ), false;
-                if( ::grantpt( master ) != 0 || ::unlockpt( master ) != 0 )
-                    return Error = err( "grantpt / unlockpt" ), close(), false;
-                const char* name = ::ptsname( master );
-                if( name == nullptr )
-                    return Error = err( "ptsname" ), close(), false;
-                path  = name;
-                slave = ::open( path.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK );
-                if( slave < 0 )
-                    return Error = err( "open " + path ), close(), false;
-                if( !setRaw( slave, 0, Error ) || !setRaw( master, 0, Error ) )
-                    return close(), false;
-                ::fcntl( master, F_SETFL, ::fcntl( master, F_GETFL ) | O_NONBLOCK );
-                if( !link.empty() )
-                {
-                    ::unlink( link.c_str() );
-                    if( ::symlink( path.c_str(), link.c_str() ) != 0 )
-                        return Error = err( "symlink " + link + " -> " + path ), close(), false;
-                }
-                return true;
-            }
-
-            void close() override
-            {
-                if( !link.empty() && !path.empty() )
-                    ::unlink( link.c_str() );
-                for( int* fd : { &slave, &master } )
-                    if( *fd >= 0 )
-                    {
-                        ::close( *fd );
-                        *fd = -1;
-                    }
-            }
-
-            int read( std::uint8_t* Data, std::size_t Size, int TimeoutMs ) override
-            {
-                if( master < 0 )
-                    return -1;
-                const int r = waitFd( master, false, TimeoutMs );
-                if( r <= 0 )
-                    return r;
-                const auto n = ::read( master, Data, Size );
-                if( n > 0 )
-                    return (int)n;
-                if( n < 0 && ( errno == EAGAIN || errno == EINTR ) )
-                    return 0;
-                // EIO / 0: no process has the slave open (cannot happen while we hold it, but a
-                // platform may still report it briefly). Not fatal: the app may (re)open it.
-                std::this_thread::sleep_for( std::chrono::milliseconds( 50 ) );
-                return 0;
-            }
-
-            std::string peer() const override { return link.empty() ? path : link; }
-            const char* verb() const override { return "listening on"; }
-
-        protected:
-            bool writeAll( const std::uint8_t* Data, std::size_t Size ) override { return master >= 0 && writeFd( master, Data, Size ); }
-
-        private:
-            std::string link, path;
-            int         master{ -1 }, slave{ -1 };
-        };
 
         //==========================================================================================
         /// A TCP client, for QEMU's -serial tcp:HOST:PORT,server (faithful mode). Retries the
@@ -187,6 +67,7 @@ namespace kickem
 
             bool open( std::string& Error ) override
             {
+                net::startup();
                 const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds( 30 );
                 for( ;; )
                 {
@@ -194,14 +75,14 @@ namespace kickem
                     hints.ai_family   = AF_UNSPEC;
                     hints.ai_socktype = SOCK_STREAM;
                     if( const int g = ::getaddrinfo( host.c_str(), port.c_str(), &hints, &res ); g != 0 )
-                        return Error = "getaddrinfo " + host + ":" + port + ": " + ::gai_strerror( g ), false;
+                        return Error = "getaddrinfo " + host + ":" + port + ": " + gaiText( g ), false;
                     for( auto* ai = res; ai != nullptr && fd < 0; ai = ai->ai_next )
                     {
-                        fd = ::socket( ai->ai_family, ai->ai_socktype, ai->ai_protocol );
-                        if( fd >= 0 && ::connect( fd, ai->ai_addr, ai->ai_addrlen ) != 0 )
+                        fd = net::openSocket( ai->ai_family, ai->ai_socktype, ai->ai_protocol );
+                        if( fd >= 0 && ::connect( fd, ai->ai_addr, (socklen_t)ai->ai_addrlen ) != 0 )
                         {
-                            Error = err( "connect " + host + ":" + port );
-                            ::close( fd );
+                            Error = "connect " + host + ":" + port + ": " + net::errorText( net::lastError() );
+                            net::closeSocket( fd );
                             fd = -1;
                         }
                     }
@@ -213,15 +94,15 @@ namespace kickem
                     std::this_thread::sleep_for( std::chrono::milliseconds( 500 ) );
                 }
                 int one = 1;
-                ::setsockopt( fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof( one ) );
-                ::fcntl( fd, F_SETFL, ::fcntl( fd, F_GETFL ) | O_NONBLOCK );
+                ::setsockopt( fd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>( &one ), sizeof( one ) );
+                net::setNonBlocking( fd );
                 return true;
             }
 
             void close() override
             {
                 if( fd >= 0 )
-                    ::close( fd );
+                    net::closeSocket( fd );
                 fd = -1;
             }
 
@@ -229,13 +110,13 @@ namespace kickem
             {
                 if( fd < 0 )
                     return -1;
-                const int r = waitFd( fd, false, TimeoutMs );
+                const int r = net::waitReady( fd, false, TimeoutMs );
                 if( r <= 0 )
                     return r;
-                const auto n = ::recv( fd, Data, Size, 0 );
+                const auto n = net::receive( fd, Data, Size );
                 if( n > 0 )
-                    return (int)n;
-                if( n < 0 && ( errno == EAGAIN || errno == EINTR ) )
+                    return n;
+                if( const int e = net::lastError(); n < 0 && ( net::wouldBlock( e ) || net::interrupted( e ) ) )
                     return 0;
                 return -1; // closed by the other end
             }
@@ -244,83 +125,13 @@ namespace kickem
             const char* verb() const override { return "connected to"; }
 
         protected:
-            bool writeAll( const std::uint8_t* Data, std::size_t Size ) override { return fd >= 0 && writeFd( fd, Data, Size ); }
+            bool writeAll( const std::uint8_t* Data, std::size_t Size ) override { return fd >= 0 && writeSocket( fd, Data, Size ); }
 
         private:
             std::string host, port;
             int         fd{ -1 };
         };
 
-        //==========================================================================================
-        speed_t speedFor( int Baud )
-        {
-            switch( Baud )
-            {
-                case 9600: return B9600;
-                case 19200: return B19200;
-                case 38400: return B38400;
-                case 57600: return B57600;
-                case 115200: return B115200;
-                case 230400: return B230400;
-                default: return 0;
-            }
-        }
-
-        /// A real serial port, 8N1, no flow control, raw.
-        class SerialTransport : public Transport
-        {
-        public:
-            SerialTransport( std::string Device, int Baud )
-                : device( std::move( Device ) ), baud( Baud ) {}
-            ~SerialTransport() override { close(); }
-
-            bool open( std::string& Error ) override
-            {
-                const speed_t s = speedFor( baud );
-                if( s == 0 )
-                    return Error = "unsupported baud rate " + std::to_string( baud ), false;
-                fd = ::open( device.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK );
-                if( fd < 0 )
-                    return Error = err( "open " + device ), false;
-                if( !setRaw( fd, s, Error ) )
-                    return close(), false;
-                ::tcflush( fd, TCIOFLUSH );
-                return true;
-            }
-
-            void close() override
-            {
-                if( fd >= 0 )
-                    ::close( fd );
-                fd = -1;
-            }
-
-            int read( std::uint8_t* Data, std::size_t Size, int TimeoutMs ) override
-            {
-                if( fd < 0 )
-                    return -1;
-                const int r = waitFd( fd, false, TimeoutMs );
-                if( r <= 0 )
-                    return r;
-                const auto n = ::read( fd, Data, Size );
-                if( n > 0 )
-                    return (int)n;
-                if( n == 0 || ( n < 0 && ( errno == EAGAIN || errno == EINTR ) ) )
-                    return 0;
-                return -1; // unplugged
-            }
-
-            std::string peer() const override { return device + "@" + std::to_string( baud ); }
-            const char* verb() const override { return "opened"; }
-
-        protected:
-            bool writeAll( const std::uint8_t* Data, std::size_t Size ) override { return fd >= 0 && writeFd( fd, Data, Size ); }
-
-        private:
-            std::string device;
-            int         baud;
-            int         fd{ -1 };
-        };
     } // namespace
 
     //==============================================================================================
@@ -349,7 +160,9 @@ namespace kickem
     {
         std::unique_ptr<Transport> t;
         if( Spec == "pty" || Spec.rfind( "pty:", 0 ) == 0 )
-            t = std::make_unique<PtyTransport>( Spec.size() > 4 ? Spec.substr( 4 ) : std::string() );
+            t = makeLocalTransport( "pty", Spec.size() > 4 ? Spec.substr( 4 ) : std::string(), Error );
+        else if( Spec == "pipe" || Spec.rfind( "pipe:", 0 ) == 0 )
+            t = makeLocalTransport( "pipe", Spec.size() > 5 ? Spec.substr( 5 ) : std::string(), Error );
         else if( Spec.rfind( "tcp:", 0 ) == 0 )
         {
             const auto rest  = Spec.substr( 4 );
@@ -370,10 +183,12 @@ namespace kickem
             }
             if( dev.empty() )
                 return Error = "expected serial:<device>[@<baud>], not " + Spec, nullptr;
-            t = std::make_unique<SerialTransport>( dev, baud );
+            t = makeSerialTransport( dev, baud );
         }
         else
-            return Error = "unknown transport '" + Spec + "' (pty[:<link>], tcp:<host>:<port>, serial:<device>[@<baud>])", nullptr;
+            return Error = "unknown transport '" + Spec + "' (pty[:<link>], pipe[:<name>], tcp:<host>:<port>, serial:<device>[@<baud>])", nullptr;
+        if( t == nullptr )
+            return nullptr;
         t->setThrottle( ThrottleBaud );
         return t;
     }

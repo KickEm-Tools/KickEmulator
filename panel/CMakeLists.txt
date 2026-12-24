@@ -17,10 +17,16 @@ if(NOT KICKEM_PROTOCOL_JUCE STREQUAL "juce")
 endif()
 
 add_library(kickem_transport STATIC ${CMAKE_SOURCE_DIR}/transport/Transport.cpp)
+if(WIN32)
+    target_sources(kickem_transport PRIVATE ${CMAKE_SOURCE_DIR}/transport/TransportWindows.cpp)
+    target_link_libraries(kickem_transport PUBLIC ws2_32)
+else()
+    target_sources(kickem_transport PRIVATE ${CMAKE_SOURCE_DIR}/transport/TransportPosix.cpp)
+endif()
 target_include_directories(kickem_transport PUBLIC ${CMAKE_SOURCE_DIR}/transport)
 target_compile_features(kickem_transport PUBLIC cxx_std_17)
 
-add_executable(kickem-panel MACOSX_BUNDLE
+add_executable(kickem-panel WIN32 MACOSX_BUNDLE
     Main.cpp
     PanelLink.cpp
     PanelControl.cpp

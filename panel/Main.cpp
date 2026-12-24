@@ -5,11 +5,12 @@
 // (started with KICK_SERIAL_DEVICE=<the pty>) receives exactly what a unit's microcontroller
 // would send.
 //
-//   kickem-panel [--transport pty|pty:<link>|tcp:<host>:<port>|serial:<dev>[@<baud>]]
+//   kickem-panel [--transport pty[:<link>]|pipe[:<name>]|tcp:<host>:<port>|serial:<dev>[@<baud>]]
 //                [--throttle [BAUD]] [--control FILE] [--quiet]
 //                [--screen window|embedded] [--screen-source unix:<path>|tcp:<host>:<port>]
 //
-//   --transport  default pty: prints "SimSerial: listening on /dev/ttysNNN"
+//   --transport  default pty: prints "SimSerial: listening on /dev/ttysNNN"; on Windows
+//                pipe: "SimSerial: listening on \\.\pipe\kickem-<pid>"
 //   --throttle   pace the link at a UART's real throughput (default 230400 baud, as the unit)
 //   --control    the scripting channel (PanelControl.h); checks/lib/kickem_ctl writes to it
 //   --quiet      no SimSerial: tx / rx line per frame (handshake and errors are still logged)
@@ -26,6 +27,12 @@
 #include "kick_Simulator.h"
 
 #include <juce_gui_basics/juce_gui_basics.h>
+
+#if JUCE_WINDOWS
+    #include <cstdio>
+    #include <fcntl.h>
+    #include <io.h>
+#endif
 
 namespace
 {
@@ -66,10 +73,18 @@ namespace
 
         void initialise( const juce::String& ) override
         {
+#if JUCE_WINDOWS
+            _setmode( _fileno( stdout ), _O_BINARY ); // the log has LF line ends on every platform
+#endif
             juce::Logger::setCurrentLogger( &logger );
             auto args = juce::StringArray( getCommandLineParameterArray() );
 
-            juce::String spec = "pty", control, screenMode = "window", screenSource;
+            #if JUCE_WINDOWS
+            juce::String spec = "pipe";
+#else
+            juce::String spec = "pty";
+#endif
+            juce::String control, screenMode = "window", screenSource;
             int          throttle = 0;
             bool         quiet    = false;
             for( int i = 0; i < args.size(); ++i )

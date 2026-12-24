@@ -26,6 +26,7 @@
 set -u
 CHECKS=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$CHECKS/.." && pwd)
+. "$CHECKS/lib/platform.sh"
 MODE=fast
 RUN_ARGS=""
 NO_BUILD=""
@@ -133,7 +134,7 @@ FOUR_BARS=$(awk -v b="$BPM" 'BEGIN { printf "%.1f", 4 * 4 * 60 / b }')
 #### 2. PUSH loads the Starter Kit ###############################################################
 "$CTL" echo SMOKE_LOAD >/dev/null
 "$CTL" press PUSH >/dev/null || fail "PUSH not delivered"
-LOADED='^Project: loaded .*/Starter Kit\(/Starter Kit.kickPrj\)\{0,1\}$'
+LOADED='^Project: loaded .*[/\\]Starter Kit\([/\\]Starter Kit.kickPrj\)\{0,1\}$'
 i=0
 LOAD_TRIES=40; [ "$MODE" = vm ] && LOAD_TRIES=240   # an emulated (TCG) guest loads slowly
 until grep -q "$LOADED" "$KLOG"; do
@@ -189,7 +190,7 @@ if [ "$MODE" = vm ]; then
     if [ -n "$GPID" ] && [ "$GPID" = "$GSTART" ]; then pass "KT_Kick still running in the guest (pid $GPID, the same process as at the handshake)"
     else fail "KT_Kick in the guest: pid now '${GPID:-none}', at the handshake '$GSTART' (crash or restart?)"; fi
 else
-    kill -0 "$KPID" 2>/dev/null && pass "Kick still running (pid $KPID)" || fail "Kick exited (crash?)"
+    running "$KPID" && pass "Kick still running (pid $KPID)" || fail "Kick exited (crash?)"
 fi
 
 #### 4. Checks ######################################################################################

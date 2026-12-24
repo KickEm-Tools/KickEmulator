@@ -1,0 +1,939 @@
+diff --git a/Kick/apps/kick/Main.cpp b/Kick/apps/kick/Main.cpp
+index 6ff6a18f..5874d3fc 100644
+--- a/Kick/apps/kick/Main.cpp
++++ b/Kick/apps/kick/Main.cpp
+@@ -25,6 +25,12 @@
+ #include "kick_audio_engine_adapter.h"
+ #include "kick_audio_interface.h"
+ 
++#if JUCE_WINDOWS
++    #include <cstdio>
++    #include <fcntl.h>
++    #include <io.h>
++#endif
++
+ #ifdef PERFETTO
+     #include "melatonin_perfetto/melatonin_perfetto.h"
+ #endif
+@@ -105,6 +111,28 @@ class TestWindow : public juce::Component
+     }
+ };
+ 
++#if JUCE_WINDOWS
++// JUCE's default logger writes to stderr on macOS and Linux but only to the debugger on Windows,
++// where a GUI program has no console. When the app is started with stderr redirected (a launcher
++// that keeps a log), log there as on the other platforms.
++class StderrLogger : public juce::Logger
++{
++public:
++    StderrLogger() { _setmode( _fileno( stderr ), _O_BINARY ); } // LF line ends, as on the other platforms
++    static bool available() { return _get_osfhandle( _fileno( stderr ) ) >= 0; }
++
++private:
++    void logMessage( const juce::String& message ) override
++    {
++        const juce::ScopedLock sl( lock );
++        std::fputs( message.toRawUTF8(), stderr );
++        std::fputc( '\n', stderr );
++        std::fflush( stderr );
++    }
++    juce::CriticalSection lock;
++};
++#endif
++
+ //==============================================================================
+ class AudioEngineApplication : public juce::JUCEApplication
+ {
+@@ -128,6 +156,13 @@ class AudioEngineApplication : public juce::JUCEApplication
+     //==============================================================================
+     void initialise( const juce::String& /*commandLine*/ ) override
+     {
++#if JUCE_WINDOWS
++        if( juce::Logger::getCurrentLogger() == nullptr && StderrLogger::available() )
++        {
++            stderrLogger = std::make_unique<StderrLogger>();
++            juce::Logger::setCurrentLogger( stderrLogger.get() );
++        }
++#endif
+         audioInterface.reset(new KickAudioInterface());
+         engineAdapter.reset(new KickAudioEngineAdapter(audioInterface));
+         
+@@ -212,6 +247,10 @@ class AudioEngineApplication : public juce::JUCEApplication
+         ui::overlayRoot() = nullptr;
+         w = nullptr;
+         adapter = nullptr;
++#if JUCE_WINDOWS
++        if( stderrLogger != nullptr && juce::Logger::getCurrentLogger() == stderrLogger.get() )
++            juce::Logger::setCurrentLogger( nullptr );
++#endif
+     }
+ 
+     //==============================================================================
+@@ -279,6 +318,9 @@ class AudioEngineApplication : public juce::JUCEApplication
+     };
+ 
+ private:
++#if JUCE_WINDOWS
++    std::unique_ptr<StderrLogger> stderrLogger;
++#endif
+     std::unique_ptr<juce::DocumentWindow> w;
+     std::unique_ptr<testcontrol::TestControl> testControl;
+     std::unique_ptr<KickDeviceAdapter>    adapter;
+diff --git a/Kick/modules/3rdParty/juce_serialport/juce_serialport.cpp b/Kick/modules/3rdParty/juce_serialport/juce_serialport.cpp
+index a9578671..53e1da6c 100644
+--- a/Kick/modules/3rdParty/juce_serialport/juce_serialport.cpp
++++ b/Kick/modules/3rdParty/juce_serialport/juce_serialport.cpp
+@@ -34,9 +34,18 @@
+     #if JUCE_MAC || defined( __APPLE__ )
+         #include <IOKit/serial/ioss.h> // IOSSIOSPEED, for rates without a B constant
+     #endif
++#else
++    #ifndef WIN32_LEAN_AND_MEAN
++        #define WIN32_LEAN_AND_MEAN
++    #endif
++    #ifndef NOMINMAX
++        #define NOMINMAX
++    #endif
++    #include <windows.h>
+ #endif
+ 
+ #include <algorithm>
++#include <cstring>
+ 
+ //==============================================================================
+ juce::String SerialPortConfig::toString() const
+@@ -93,15 +102,17 @@ void SerialPort::detach( SerialPortInputStream* s )
+     streams.removeFirstMatchingValue( s );
+ }
+ 
+-bool SerialPort::exists() const
+-{
+-    return portPath.isNotEmpty() && juce::File::isAbsolutePath( portPath ) && juce::File( portPath ).exists();
+-}
++bool SerialPort::exists() const { return pathExists( portPath ); }
+ 
+-bool SerialPort::isOpen() const { return fd.load() >= 0; }
++bool SerialPort::isOpen() const { return fd.load() != -1; }
+ 
+ #if JUCE_SERIALPORT_POSIX
+ 
++bool SerialPort::pathExists( const juce::String& path )
++{
++    return path.isNotEmpty() && juce::File::isAbsolutePath( path ) && juce::File( path ).exists();
++}
++
+ namespace
+ {
+     struct SpeedEntry
+@@ -596,36 +607,329 @@ void SerialPortInputStream::run()
+     }
+ }
+ 
+-#else // Windows: no implementation
++#else // Windows: COM ports and named pipes, with overlapped I/O
+ 
+-juce::StringPairArray SerialPort::getSerialPortPaths() { return {}; }
++namespace
++{
++    HANDLE toHandle( int fd ) { return (HANDLE)(intptr_t)fd; }
++
++    juce::String errorText( DWORD error )
++    {
++        char  text[256]{};
++        DWORD n = ::FormatMessageA( FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, error,
++                                    MAKELANGID( LANG_ENGLISH, SUBLANG_ENGLISH_US ), text, sizeof( text ) - 1, nullptr );
++        juce::ignoreUnused( n );
++        return juce::String( text ).trim() + " (error " + juce::String( (int)error ) + ")";
++    }
++
++    bool isPipePath( const juce::String& path ) { return path.startsWithIgnoreCase( "\\\\.\\pipe\\" ); }
++    bool isPipe( int fd ) { return ::GetFileType( toHandle( fd ) ) == FILE_TYPE_PIPE; }
++
++    /// "COM3" as "\\.\COM3", which also works above COM9; anything else as it is.
++    juce::String devicePath( const juce::String& path )
++    {
++        return path.startsWithIgnoreCase( "COM" ) ? "\\\\.\\" + path : path;
++    }
++
++    /// An event for one overlapped operation.
++    struct IoEvent
++    {
++        IoEvent() : handle( ::CreateEventW( nullptr, TRUE, FALSE, nullptr ) ) {}
++        ~IoEvent() { ::CloseHandle( handle ); }
++        HANDLE handle;
++    };
++}
++
++juce::StringPairArray SerialPort::getSerialPortPaths()
++{
++    juce::StringArray names;
++    HKEY              key = nullptr;
++    if( ::RegOpenKeyExW( HKEY_LOCAL_MACHINE, L"HARDWARE\\DEVICEMAP\\SERIALCOMM", 0, KEY_READ, &key ) == ERROR_SUCCESS )
++    {
++        for( DWORD i = 0;; ++i )
++        {
++            wchar_t name[256]{}, value[256]{};
++            DWORD   nameLength = 256, valueBytes = sizeof( value ) - sizeof( wchar_t ), type = 0;
++            if( ::RegEnumValueW( key, i, name, &nameLength, nullptr, &type, (BYTE*)value, &valueBytes ) != ERROR_SUCCESS )
++                break;
++            if( type == REG_SZ )
++                names.add( juce::String( value ) );
++        }
++        ::RegCloseKey( key );
++    }
++    names.sortNatural();
++
++    juce::StringPairArray result;
++    for( const auto& n : names )
++        result.set( n, "\\\\.\\" + n );
++    return result;
++}
++
++bool SerialPort::pathExists( const juce::String& path )
++{
++    if( isPipePath( path ) )
++        // Fails with ERROR_FILE_NOT_FOUND when there is no such pipe, and with a timeout when it is busy.
++        return ::WaitNamedPipeW( path.toWideCharPointer(), 1 ) != 0 || ::GetLastError() != ERROR_FILE_NOT_FOUND;
++    const auto name = path.fromLastOccurrenceOf( "\\", false, false );
++    wchar_t    target[512]{};
++    return name.isNotEmpty() && ::QueryDosDeviceW( name.toWideCharPointer(), target, 512 ) != 0;
++}
+ 
+ bool SerialPort::open( const juce::String& newPortPath )
+ {
++    close();
+     portPath = newPortPath;
+-    report( "SerialPort open", newPortPath + ": no serial port support in this build" );
+-    return false;
++
++    const HANDLE h = ::CreateFileW( devicePath( newPortPath ).toWideCharPointer(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
++                                    FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr );
++    if( h == INVALID_HANDLE_VALUE )
++    {
++        report( "SerialPort open", newPortPath + ": " + errorText( ::GetLastError() ) );
++        return false;
++    }
++
++    const int f = (int)(intptr_t)h;
++    if( !isPipe( f ) )
++    {
++        // A read returns as soon as there is something, or after a second with nothing.
++        COMMTIMEOUTS t{};
++        t.ReadIntervalTimeout        = MAXDWORD;
++        t.ReadTotalTimeoutMultiplier = MAXDWORD;
++        t.ReadTotalTimeoutConstant   = 1000;
++        if( !::SetCommTimeouts( h, &t ) )
++        {
++            report( "SerialPort open", newPortPath + " is not a serial port: " + errorText( ::GetLastError() ) );
++            ::CloseHandle( h );
++            return false;
++        }
++        // Drop whatever the driver buffered before we opened it.
++        ::PurgeComm( h, PURGE_RXCLEAR | PURGE_TXCLEAR );
++    }
++
++    fd.store( f );
++
++    const juce::ScopedLock sl( streamsLock );
++    for( auto* s : streams )
++        s->startThread();
++    return true;
++}
++
++void SerialPort::close()
++{
++    {
++        const juce::ScopedLock sl( streamsLock );
++        for( auto* s : streams )
++            s->stopReading();
++    }
++
++    const juce::ScopedLock wl( writeLock );
++    const int              f = fd.exchange( -1 );
++    if( f != -1 )
++        ::CloseHandle( toHandle( f ) );
+ }
+ 
+-void SerialPort::close() {}
+-bool SerialPort::setConfig( const SerialPortConfig& ) { return false; }
+-bool SerialPort::getConfig( SerialPortConfig& ) const { return false; }
+-bool SerialPort::write( const void*, size_t, int ) { return false; }
++bool SerialPort::setConfig( const SerialPortConfig& c )
++{
++    const int f = fd.load();
++    if( f == -1 )
++        return false;
++    if( isPipe( f ) )
++    {
++        pipeConfig = c;
++        return true;
++    }
++
++    DCB dcb{};
++    dcb.DCBlength = sizeof( dcb );
++    if( !::GetCommState( toHandle( f ), &dcb ) )
++    {
++        report( "SerialPort config", errorText( ::GetLastError() ) );
++        return false;
++    }
+ 
++    static const BYTE parities[] = { NOPARITY, ODDPARITY, EVENPARITY, MARKPARITY, SPACEPARITY };
++    static const BYTE stops[]    = { ONESTOPBIT, ONE5STOPBITS, TWOSTOPBITS };
++    const bool        hardware   = c.flowcontrol == SerialPortConfig::FLOWCONTROL_HARDWARE;
++    const bool        software   = c.flowcontrol == SerialPortConfig::FLOWCONTROL_XONXOFF;
++
++    dcb.BaudRate        = c.bps;
++    dcb.ByteSize        = (BYTE)c.databits;
++    dcb.Parity          = parities[juce::jlimit( 0, 4, (int)c.parity )];
++    dcb.StopBits        = stops[juce::jlimit( 0, 2, (int)c.stopbits )];
++    dcb.fBinary         = TRUE;
++    dcb.fParity         = c.parity != SerialPortConfig::SERIALPORT_PARITY_NONE;
++    dcb.fOutxCtsFlow    = hardware;
++    dcb.fOutxDsrFlow    = FALSE;
++    dcb.fDsrSensitivity = FALSE;
++    dcb.fDtrControl     = DTR_CONTROL_ENABLE;
++    dcb.fRtsControl     = hardware ? RTS_CONTROL_HANDSHAKE : RTS_CONTROL_ENABLE;
++    dcb.fOutX           = software;
++    dcb.fInX            = software;
++    dcb.fErrorChar      = FALSE;
++    dcb.fNull           = FALSE;
++    dcb.fAbortOnError   = FALSE;
++    if( !::SetCommState( toHandle( f ), &dcb ) )
++    {
++        report( "SerialPort config", c.toString() + " refused: " + errorText( ::GetLastError() ) );
++        return false;
++    }
++    return true;
++}
++
++bool SerialPort::getConfig( SerialPortConfig& out ) const
++{
++    const int f = fd.load();
++    if( f == -1 )
++        return false;
++    if( isPipe( f ) )
++    {
++        out = pipeConfig;
++        return true;
++    }
++
++    DCB dcb{};
++    dcb.DCBlength = sizeof( dcb );
++    if( !::GetCommState( toHandle( f ), &dcb ) )
++        return false;
++    out.bps         = dcb.BaudRate;
++    out.databits    = dcb.ByteSize;
++    out.parity      = (SerialPortConfig::SerialPortParity)dcb.Parity; // both count none, odd, even, mark, space
++    out.stopbits    = (SerialPortConfig::SerialPortStopBits)dcb.StopBits;
++    out.flowcontrol = dcb.fOutxCtsFlow ? SerialPortConfig::FLOWCONTROL_HARDWARE
++                      : dcb.fOutX      ? SerialPortConfig::FLOWCONTROL_XONXOFF
++                                       : SerialPortConfig::FLOWCONTROL_NONE;
++    return true;
++}
++
++bool SerialPort::write( const void* data, size_t numBytes, int timeoutMs )
++{
++    const juce::ScopedLock sl( writeLock );
++    const int              f = fd.load();
++    if( f == -1 )
++        return false;
++
++    IoEvent done;
++    auto*   p    = static_cast<const char*>( data );
++    size_t  left = numBytes;
++    while( left > 0 )
++    {
++        OVERLAPPED ov{};
++        ov.hEvent = done.handle;
++        DWORD n   = 0;
++        if( !::WriteFile( toHandle( f ), p, (DWORD)left, nullptr, &ov ) && ::GetLastError() != ERROR_IO_PENDING )
++        {
++            report( "SerialPort write", portPath + ": " + errorText( ::GetLastError() ) );
++            return false;
++        }
++        if( ::WaitForSingleObject( done.handle, (DWORD)timeoutMs ) != WAIT_OBJECT_0 )
++            ::CancelIoEx( toHandle( f ), &ov );
++        if( !::GetOverlappedResult( toHandle( f ), &ov, &n, TRUE ) )
++        {
++            const auto e = ::GetLastError();
++            if( e == ERROR_OPERATION_ABORTED )
++                report( "SerialPort write", portPath + ": the device took no data for " + juce::String( timeoutMs ) + " ms, " + juce::String( (juce::int64)left ) + " bytes dropped" );
++            else
++                report( "SerialPort write", portPath + ": " + errorText( e ) );
++            return false;
++        }
++        p += n;
++        left -= n;
++    }
++    return true;
++}
++
++//==============================================================================
+ SerialPortInputStream::SerialPortInputStream( SerialPort* p )
+     : juce::Thread( "SerialPort reader" )
+     , port( p )
++    , wakeEvent( ::CreateEventW( nullptr, TRUE, FALSE, nullptr ) )
++{
++    if( port != nullptr )
++    {
++        port->attach( this );
++        if( port->isOpen() )
++            startThread();
++    }
++}
++
++SerialPortInputStream::~SerialPortInputStream()
+ {
++    stopReading();
++    cancelPendingUpdate();
++    if( port != nullptr )
++        port->detach( this );
++    ::CloseHandle( wakeEvent );
+ }
+ 
+-SerialPortInputStream::~SerialPortInputStream() { cancelPendingUpdate(); }
+-void SerialPortInputStream::stopReading() {}
+-void SerialPortInputStream::run() {}
++void SerialPortInputStream::stopReading()
++{
++    signalThreadShouldExit();
++    ::SetEvent( wakeEvent );
++    stopThread( 2000 );
++    ::ResetEvent( wakeEvent );
++}
+ 
+ void SerialPortInputStream::setNotify( notifyflag flag, char c )
+ {
+     notifyChar.store( c );
+     notify.store( flag );
++
++    // Bytes that arrived before notifications were switched on would otherwise wait for the next.
++    const juce::ScopedLock sl( bufferLock );
++    if( !buffer.empty() && ( flag == NOTIFY_ALWAYS || ( flag == NOTIFY_ON_CHAR && std::find( buffer.begin(), buffer.end(), c ) != buffer.end() ) ) )
++        triggerAsyncUpdate();
++}
++
++void SerialPortInputStream::run()
++{
++    char    chunk[4096];
++    IoEvent done;
++    while( !threadShouldExit() )
++    {
++        auto* p = port;
++        if( p == nullptr )
++            break;
++        const int f = p->getHandle();
++        if( f == -1 )
++            break;
++
++        OVERLAPPED ov{};
++        ov.hEvent = done.handle;
++        DWORD n = 0, error = ERROR_SUCCESS;
++        if( !::ReadFile( toHandle( f ), chunk, sizeof chunk, nullptr, &ov ) && ::GetLastError() != ERROR_IO_PENDING )
++            error = ::GetLastError();
++        else
++        {
++            const HANDLE waits[] = { done.handle, wakeEvent };
++            if( ::WaitForMultipleObjects( 2, waits, FALSE, INFINITE ) != WAIT_OBJECT_0 )
++                ::CancelIoEx( toHandle( f ), &ov ); // woken by stopReading()
++            if( !::GetOverlappedResult( toHandle( f ), &ov, &n, TRUE ) )
++                error = ::GetLastError();
++        }
++        if( error == ERROR_OPERATION_ABORTED && threadShouldExit() )
++            break;
++        if( error != ERROR_SUCCESS )
++        {
++            // The other end has gone (a pipe whose server closed it, an adapter unplugged).
++            p->report( "SerialPort read", p->getPortPath() + ": " + errorText( error ) + "; reader stopped" );
++            break;
++        }
++        if( n == 0 )
++            continue;
++
++        bool wake = false;
++        {
++            const juce::ScopedLock sl( bufferLock );
++            buffer.insert( buffer.end(), chunk, chunk + n );
++        }
++        const int flag = notify.load();
++        if( flag == NOTIFY_ALWAYS )
++            wake = true;
++        else if( flag == NOTIFY_ON_CHAR )
++            wake = std::memchr( chunk, notifyChar.load(), (size_t)n ) != nullptr;
++        if( wake )
++            triggerAsyncUpdate();
++    }
+ }
+ 
+ #endif
+diff --git a/Kick/modules/3rdParty/juce_serialport/juce_serialport.h b/Kick/modules/3rdParty/juce_serialport/juce_serialport.h
+index fc6b8e7e..e82be926 100644
+--- a/Kick/modules/3rdParty/juce_serialport/juce_serialport.h
++++ b/Kick/modules/3rdParty/juce_serialport/juce_serialport.h
+@@ -47,8 +47,9 @@
+  *  - SerialPortOutputStream writes straight to the port; it has no buffer of its own.
+  *  - SerialPort::getSerialPortPaths() lists the serial devices in /dev.
+  *
+- * Windows has no termios: there the classes compile, the port never opens, reads are empty and
+- * writes are discarded (the app drives the control surface from the keyboard on desktops).
++ * On Windows the same classes work on a COM port (CreateFile, SetCommState) or on a named pipe
++ * (\\.\pipe\<name>), which takes the place of a pseudo-terminal there: baud rate and framing
++ * are remembered but mean nothing on a pipe.
+  */
+ 
+ #pragma once
+@@ -63,10 +64,11 @@
+     #include <vector>
+ 
+     #if JUCE_WINDOWS
+-        #pragma message( "juce_serialport has no Windows implementation: serial ports never open in this build" )
+         #define JUCE_SERIALPORT_POSIX 0
++        #define JUCE_SERIALPORT_WINDOWS 1
+     #else
+         #define JUCE_SERIALPORT_POSIX 1
++        #define JUCE_SERIALPORT_WINDOWS 0
+     #endif
+ 
+ class SerialPortInputStream;
+@@ -127,9 +129,14 @@ class SerialPort
+ 
+     /// The serial devices in /dev, as { name, path } pairs, for example { "ttymxc0", "/dev/ttymxc0" }.
+     /// Linux: ttyS*, ttyUSB*, ttyACM*, ttyAMA*, ttymxc*, ttyLP*, rfcomm*. macOS: cu.* and tty.*.
+-    /// Empty on Windows.
++    /// Windows: the COM ports, for example { "COM3", "\\.\COM3" }.
+     static juce::StringPairArray getSerialPortPaths();
+ 
++    /// True when path names a port that open() could try: an absolute path of an existing file;
++    /// on Windows a COM port ("COM3" or "\\.\COM3") or a named pipe that exists. Never connects
++    /// to a pipe, which juce::File::exists() would.
++    static bool pathExists( const juce::String& path );
++
+     /// Opens the device (O_RDWR | O_NOCTTY), in raw mode, and keeps the current settings until
+     /// setConfig() is called. Closes a port that is already open first.
+     bool open( const juce::String& newPortPath );
+@@ -151,7 +158,7 @@ class SerialPort
+     /// Returns false if the port is closed, the write failed or the device stalled.
+     bool write( const void* data, size_t numBytes, int timeoutMs = 1000 );
+ 
+-    /// The file descriptor, or -1.
++    /// The file descriptor, or -1. On Windows the HANDLE, whose significant bits fit in an int.
+     int getHandle() const { return fd.load(); }
+ 
+     void report( const juce::String& context, const juce::String& message ) const;
+@@ -165,6 +172,9 @@ class SerialPort
+     std::atomic<int>                      fd{ -1 };
+     DebugFunction                         debugFn;
+     juce::CriticalSection                 streamsLock, writeLock;
++    #if JUCE_SERIALPORT_WINDOWS
++    SerialPortConfig                      pipeConfig; // what setConfig() was given, for a pipe
++    #endif
+     juce::Array<SerialPortInputStream*>   streams;
+ 
+     JUCE_DECLARE_NON_COPYABLE( SerialPort )
+@@ -217,7 +227,11 @@ class SerialPortInputStream : public juce::InputStream,
+     size_t readableBytesLocked() const;
+ 
+     SerialPort*               port;
++    #if JUCE_SERIALPORT_WINDOWS
++    void*                     wakeEvent{ nullptr };
++    #else
+     int                       wakePipe[2]{ -1, -1 };
++    #endif
+     juce::CriticalSection     bufferLock;
+     std::vector<char>         buffer;
+     bool                      inCallback{ false };
+diff --git a/Kick/modules/input_events/input_events.cpp b/Kick/modules/input_events/input_events.cpp
+index c40bbb78..d03aa6f0 100644
+--- a/Kick/modules/input_events/input_events.cpp
++++ b/Kick/modules/input_events/input_events.cpp
+@@ -10,9 +10,10 @@
+ #include "source/kick_SurfaceFrameReader.h"
+ 
+ // The serial link to the control-surface microcontroller: compiled wherever juce_serialport has
+-// a POSIX implementation (Linux, macOS). On the unit it is /dev/ttymxc0; KICK_SERIAL_DEVICE
+-// names another device (a USB adapter, or the pseudo-terminal of a simulated panel).
+-#if JUCE_SERIALPORT_POSIX
++// an implementation (Linux, macOS, Windows). On the unit it is /dev/ttymxc0; KICK_SERIAL_DEVICE
++// names another device (a USB adapter, or the pseudo-terminal of a simulated panel; on
++// Windows a COM port or a named pipe).
++#if JUCE_SERIALPORT_POSIX || JUCE_SERIALPORT_WINDOWS
+     #define KICK_SERIAL_LINK 1
+ #else
+     #define KICK_SERIAL_LINK 0
+@@ -64,7 +65,7 @@ namespace Controls
+             const juce::String serialDev    = overridePath.isNotEmpty() ? overridePath : juce::String( "/dev/ttymxc0" );
+             const juce::String origin       = overridePath.isNotEmpty() ? "KICK_SERIAL_DEVICE" : "default";
+ 
+-            if( juce::File::isAbsolutePath( serialDev ) && juce::File( serialDev ).exists() )
++            if( SerialPort::pathExists( serialDev ) )
+             {
+                 juce::StringPairArray portlist = SerialPort::getSerialPortPaths();
+ 
+diff --git a/Kick/modules/test_control/source/kick_ScreenMirror.cpp b/Kick/modules/test_control/source/kick_ScreenMirror.cpp
+index 065cbaed..60d0d7f5 100644
+--- a/Kick/modules/test_control/source/kick_ScreenMirror.cpp
++++ b/Kick/modules/test_control/source/kick_ScreenMirror.cpp
+@@ -19,26 +19,6 @@
+  * SPDX-License-Identifier: AGPL-3.0-or-later
+  */
+ 
+-#if JUCE_WINDOWS
+-
+-namespace testcontrol
+-{
+-    bool ScreenMirror::requested()
+-    {
+-        static const bool r = juce::SystemStats::getEnvironmentVariable( "KICK_SCREEN_MIRROR", {} ).trim().isNotEmpty();
+-        return r;
+-    }
+-    juce::ComponentPeer* ScreenMirror::createPeer( juce::Component&, int )
+-    {
+-        if( requested() )
+-            juce::Logger::writeToLog( "ScreenMirror: not available on Windows (needs unix sockets); using a normal window" );
+-        return nullptr;
+-    }
+-    bool ScreenMirror::isMirrored( const juce::Component& ) { return false; }
+-} // namespace testcontrol
+-
+-#else
+-
+     #include <atomic>
+     #include <cerrno>
+     #include <cstdlib>
+@@ -50,12 +30,27 @@ namespace testcontrol
+     #include <mutex>
+     #include <vector>
+ 
+-    #include <fcntl.h>
+-    #include <poll.h>
+-    #include <sys/socket.h>
+-    #include <sys/stat.h>
+-    #include <sys/un.h>
+-    #include <unistd.h>
++    #if JUCE_WINDOWS
++        #ifndef WIN32_LEAN_AND_MEAN
++            #define WIN32_LEAN_AND_MEAN
++        #endif
++        #ifndef NOMINMAX
++            #define NOMINMAX
++        #endif
++        #include <winsock2.h>
++        #include <ws2tcpip.h>
++        #include <afunix.h> // unix sockets: Windows 10 version 1803 or later
++        #if JUCE_MSVC
++            #pragma comment( lib, "ws2_32.lib" )
++        #endif
++    #else
++        #include <fcntl.h>
++        #include <poll.h>
++        #include <sys/socket.h>
++        #include <sys/stat.h>
++        #include <sys/un.h>
++        #include <unistd.h>
++    #endif
+ 
+ namespace testcontrol
+ {
+@@ -80,6 +75,94 @@ namespace testcontrol
+ 
+         constexpr int maxFramesPerSecond = 30;
+ 
++        //==========================================================================================
++        // What differs between BSD sockets and Winsock. A SOCKET is a kernel handle, whose
++        // significant bits fit in an int, so descriptors are ints on both.
++    #if JUCE_WINDOWS
++        using PollFd = WSAPOLLFD;
++        PollFd       pollFor( int Fd ) { return { (SOCKET)Fd, POLLIN, 0 }; }
++        int          pollFds( PollFd* Fds, int Count, int TimeoutMs ) { return ::WSAPoll( Fds, (ULONG)Count, TimeoutMs ); }
++        int          receive( int Fd, void* Data, size_t Size ) { return ::recv( (SOCKET)Fd, static_cast<char*>( Data ), (int)Size, 0 ); }
++        int          transmit( int Fd, const void* Data, size_t Size ) { return ::send( (SOCKET)Fd, static_cast<const char*>( Data ), (int)Size, 0 ); }
++        bool         interrupted() { return ::WSAGetLastError() == WSAEINTR; }
++        void         closeFd( int Fd ) { ::closesocket( (SOCKET)Fd ); }
++        juce::String socketError() { return "Winsock error " + juce::String( ::WSAGetLastError() ); }
++        void         setTimeouts( int Fd, int Seconds )
++        {
++            const DWORD ms = (DWORD)Seconds * 1000;
++            ::setsockopt( (SOCKET)Fd, SOL_SOCKET, SO_RCVTIMEO, (const char*)&ms, sizeof( ms ) );
++            ::setsockopt( (SOCKET)Fd, SOL_SOCKET, SO_SNDTIMEO, (const char*)&ms, sizeof( ms ) );
++        }
++
++        /// WSAPoll waits for sockets only, so the wake-up "pipe" is a UDP socket on the loopback
++        /// interface connected to itself: it receives nothing but its own datagrams.
++        bool openWake( int ( &Fds )[2] )
++        {
++            const SOCKET s = ::socket( AF_INET, SOCK_DGRAM, IPPROTO_UDP );
++            if( s == INVALID_SOCKET )
++                return false;
++            sockaddr_in a{};
++            a.sin_family      = AF_INET;
++            a.sin_addr.s_addr = htonl( INADDR_LOOPBACK );
++            int    length     = sizeof( a );
++            u_long on         = 1;
++            if( ::bind( s, (sockaddr*)&a, sizeof( a ) ) != 0 || ::getsockname( s, (sockaddr*)&a, &length ) != 0
++                || ::connect( s, (sockaddr*)&a, sizeof( a ) ) != 0 || ::ioctlsocket( s, FIONBIO, &on ) != 0 )
++            {
++                ::closesocket( s );
++                return false;
++            }
++            Fds[0] = Fds[1] = (int)s;
++            return true;
++        }
++        int wakeRead( int Fd, void* Data, size_t Size ) { return receive( Fd, Data, Size ); }
++        int wakeWrite( int Fd, const void* Data, size_t Size ) { return transmit( Fd, Data, Size ); }
++
++        /// Removes a socket file; false when something else is there. Windows keeps a unix socket
++        /// as a reparse point.
++        bool removeSocketFile( const juce::String& Path )
++        {
++            const DWORD attributes = ::GetFileAttributesW( Path.toWideCharPointer() );
++            if( attributes == INVALID_FILE_ATTRIBUTES )
++                return true;
++            if( ( attributes & FILE_ATTRIBUTE_REPARSE_POINT ) == 0 || ( attributes & FILE_ATTRIBUTE_DIRECTORY ) != 0 )
++                return false;
++            return ::DeleteFileW( Path.toWideCharPointer() ) != 0;
++        }
++    #else
++        using PollFd = pollfd;
++        PollFd  pollFor( int Fd ) { return { Fd, POLLIN, 0 }; }
++        int     pollFds( PollFd* Fds, int Count, int TimeoutMs ) { return ::poll( Fds, (nfds_t)Count, TimeoutMs ); }
++        ssize_t receive( int Fd, void* Data, size_t Size ) { return ::recv( Fd, Data, Size, 0 ); }
++        ssize_t transmit( int Fd, const void* Data, size_t Size )
++        {
++        #ifdef MSG_NOSIGNAL
++            return ::send( Fd, Data, Size, MSG_NOSIGNAL );
++        #else
++            return ::send( Fd, Data, Size, 0 ); // macOS: SO_NOSIGPIPE on the socket
++        #endif
++        }
++        bool         interrupted() { return errno == EINTR; }
++        void         closeFd( int Fd ) { ::close( Fd ); }
++        juce::String socketError() { return std::strerror( errno ); }
++        void         setTimeouts( int Fd, int Seconds )
++        {
++            timeval tv{ Seconds, 0 };
++            ::setsockopt( Fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof( tv ) );
++            ::setsockopt( Fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof( tv ) );
++        }
++        bool openWake( int ( &Fds )[2] )
++        {
++            if( ::pipe( Fds ) != 0 )
++                return false;
++            for( int fd : Fds )
++                ::fcntl( fd, F_SETFL, ::fcntl( fd, F_GETFL ) | O_NONBLOCK );
++            return true;
++        }
++        ssize_t wakeRead( int Fd, void* Data, size_t Size ) { return ::read( Fd, Data, Size ); }
++        ssize_t wakeWrite( int Fd, const void* Data, size_t Size ) { return ::write( Fd, Data, Size ); }
++    #endif
++
+         //==========================================================================================
+         // Socket helpers (blocking, with the timeouts set on the socket).
+         bool readAll( int Fd, void* Data, size_t Size )
+@@ -87,13 +170,13 @@ namespace testcontrol
+             auto* p = static_cast<std::uint8_t*>( Data );
+             while( Size > 0 )
+             {
+-                const auto n = ::recv( Fd, p, Size, 0 );
++                const auto n = receive( Fd, p, Size );
+                 if( n > 0 )
+                 {
+                     p += n;
+                     Size -= (size_t)n;
+                 }
+-                else if( n < 0 && errno == EINTR )
++                else if( n < 0 && interrupted() )
+                     continue;
+                 else
+                     return false;
+@@ -103,21 +186,16 @@ namespace testcontrol
+ 
+         bool writeAll( int Fd, const void* Data, size_t Size )
+         {
+-            #ifdef MSG_NOSIGNAL
+-            constexpr int sendFlags = MSG_NOSIGNAL;
+-            #else
+-            constexpr int sendFlags = 0; // macOS: SO_NOSIGPIPE on the socket
+-            #endif
+             auto* p = static_cast<const std::uint8_t*>( Data );
+             while( Size > 0 )
+             {
+-                const auto n = ::send( Fd, p, Size, sendFlags );
++                const auto n = transmit( Fd, p, Size );
+                 if( n > 0 )
+                 {
+                     p += n;
+                     Size -= (size_t)n;
+                 }
+-                else if( n < 0 && errno == EINTR )
++                else if( n < 0 && interrupted() )
+                     continue;
+                 else
+                     return false;
+@@ -215,39 +293,61 @@ namespace testcontrol
+                 signalThreadShouldExit();
+                 wake();
+                 stopThread( 3000 );
+-                for( int fd : { listenFd, wakeFds[0], wakeFds[1] } )
++                for( int fd : { listenFd, wakeFds[0], wakeFds[1] != wakeFds[0] ? wakeFds[1] : -1 } )
+                     if( fd >= 0 )
+-                        ::close( fd );
++                        closeFd( fd );
++    #if JUCE_WINDOWS
++                // Windows gives the file no inode to compare, so it stays when bind() failed.
++                if( ownsSocketFile )
++                    removeSocketFile( path );
++    #else
+                 // Only our own socket file: a newer instance may have bound the same path since.
+                 struct stat st{};
+                 if( ::stat( path.toRawUTF8(), &st ) == 0 && st.st_ino == socketInode && S_ISSOCK( st.st_mode ) )
+                     ::unlink( path.toRawUTF8() );
++    #endif
+             }
+ 
+             bool open( juce::String& Error )
+             {
++    #if JUCE_WINDOWS
++                WSADATA wsa{};
++                if( ::WSAStartup( MAKEWORD( 2, 2 ), &wsa ) != 0 ) // once per server, for the process's life
++                {
++                    Error = "WSAStartup failed";
++                    return false;
++                }
++    #endif
+                 sockaddr_un addr{};
+                 if( (size_t)path.getNumBytesAsUTF8() >= sizeof( addr.sun_path ) )
+                 {
+                     Error = "the path is longer than " + juce::String( (int)sizeof( addr.sun_path ) - 1 ) + " bytes";
+                     return false;
+                 }
+-                if( ::pipe( wakeFds ) != 0 )
++                if( !openWake( wakeFds ) )
+                 {
+-                    Error = juce::String( "pipe: " ) + juce::String( std::strerror( errno ) );
++                    Error = "wake-up channel: " + socketError();
+                     return false;
+                 }
+-                for( int fd : wakeFds )
+-                    ::fcntl( fd, F_SETFL, ::fcntl( fd, F_GETFL ) | O_NONBLOCK );
+ 
+-                listenFd = ::socket( AF_UNIX, SOCK_STREAM, 0 );
++                listenFd = (int)::socket( AF_UNIX, SOCK_STREAM, 0 );
+                 if( listenFd < 0 )
+                 {
+-                    Error = juce::String( "socket: " ) + juce::String( std::strerror( errno ) );
++                    Error = "socket: " + socketError();
+                     return false;
+                 }
+                 addr.sun_family = AF_UNIX;
+                 std::strncpy( addr.sun_path, path.toRawUTF8(), sizeof( addr.sun_path ) - 1 );
++    #if JUCE_WINDOWS
++                if( !removeSocketFile( path ) ) // a stale socket from an earlier run
++                {
++                    Error = "exists and is not a socket";
++                    return false;
++                }
++                // The file inherits the directory's permissions (the user's own cache directory).
++                const int bound = ::bind( listenFd, (sockaddr*)&addr, sizeof( addr ) );
++                ownsSocketFile  = bound == 0;
++    #else
+                 struct stat st{};
+                 if( ::lstat( path.toRawUTF8(), &st ) == 0 )
+                 {
+@@ -261,13 +361,16 @@ namespace testcontrol
+                 const auto oldMask = ::umask( 0077 ); // the socket file: owner only
+                 const int  bound   = ::bind( listenFd, (sockaddr*)&addr, sizeof( addr ) );
+                 ::umask( oldMask );
++    #endif
+                 if( bound != 0 || ::listen( listenFd, 2 ) != 0 )
+                 {
+-                    Error = juce::String( "bind / listen: " ) + juce::String( std::strerror( errno ) );
++                    Error = "bind / listen: " + socketError();
+                     return false;
+                 }
++    #if ! JUCE_WINDOWS
+                 if( ::stat( path.toRawUTF8(), &st ) == 0 )
+                     socketInode = st.st_ino;
++    #endif
+                 startThread();
+                 return true;
+             }
+@@ -303,43 +406,41 @@ namespace testcontrol
+                 if( wakeFds[1] >= 0 )
+                 {
+                     const char c = 1;
+-                    [[maybe_unused]] auto n = ::write( wakeFds[1], &c, 1 );
++                    [[maybe_unused]] auto n = wakeWrite( wakeFds[1], &c, 1 );
+                 }
+             }
+ 
+             void drainWake()
+             {
+                 char buf[64];
+-                while( ::read( wakeFds[0], buf, sizeof( buf ) ) > 0 ) {}
++                while( wakeRead( wakeFds[0], buf, sizeof( buf ) ) > 0 ) {}
+             }
+ 
+             void run() override
+             {
+                 while( !threadShouldExit() )
+                 {
+-                    pollfd fds[2] = { { listenFd, POLLIN, 0 }, { wakeFds[0], POLLIN, 0 } };
+-                    if( ::poll( fds, 2, 500 ) <= 0 )
++                    PollFd fds[2] = { pollFor( listenFd ), pollFor( wakeFds[0] ) };
++                    if( pollFds( fds, 2, 500 ) <= 0 )
+                         continue;
+                     if( fds[1].revents != 0 )
+                         drainWake();
+                     if( ( fds[0].revents & POLLIN ) == 0 )
+                         continue;
+-                    const int fd = ::accept( listenFd, nullptr, nullptr );
++                    const int fd = (int)::accept( listenFd, nullptr, nullptr );
+                     if( fd < 0 )
+                         continue;
+                     #ifdef SO_NOSIGPIPE
+                     int one = 1;
+                     ::setsockopt( fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof( one ) );
+                     #endif
+-                    timeval tv{ 5, 0 };
+-                    ::setsockopt( fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof( tv ) );
+-                    ::setsockopt( fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof( tv ) );
++                    setTimeouts( fd, 5 );
+                     juce::String why;
+                     if( handshake( fd, why ) )
+                         serve( fd );
+                     else
+                         mirrorLog( "viewer refused: " + why );
+-                    ::close( fd );
++                    closeFd( fd );
+                 }
+             }
+ 
+@@ -411,8 +512,8 @@ namespace testcontrol
+                 juce::String why       = "viewer closed the connection";
+                 while( !threadShouldExit() )
+                 {
+-                    pollfd fds[3] = { { Fd, POLLIN, 0 }, { wakeFds[0], POLLIN, 0 }, { listenFd, POLLIN, 0 } };
+-                    ::poll( fds, 3, 1000 );
++                    PollFd fds[3] = { pollFor( Fd ), pollFor( wakeFds[0] ), pollFor( listenFd ) };
++                    pollFds( fds, 3, 1000 );
+                     if( fds[1].revents != 0 )
+                         drainWake();
+                     if( fds[2].revents & POLLIN )
+@@ -561,7 +662,11 @@ namespace testcontrol
+ 
+             const juce::String       path;
+             int                      listenFd{ -1 }, wakeFds[2]{ -1, -1 };
++    #if JUCE_WINDOWS
++            bool                     ownsSocketFile{ false };
++    #else
+             ino_t                    socketInode{ 0 };
++    #endif
+             juce::RectangleList<int> unsent; // under lock
+             std::atomic<bool>        dropViewer{ false };
+             PixelFormat              format;
+@@ -765,5 +870,3 @@ namespace testcontrol
+         return dynamic_cast<MirrorPeer*>( C.getPeer() ) != nullptr;
+     }
+ } // namespace testcontrol
+-
+-#endif

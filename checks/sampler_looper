@@ -43,7 +43,7 @@ PROBE="$OUT/tone-probe.wav"
 KICK_AUDIO_INPUT=tone start_emulator
 DEMOS="$(kbuild)/demos"
 "$CTL" tap 283 150 >/dev/null                      # Projects: touch "Demo 01" (second tile)
-wait_loaded 'Project: loaded .*/Demo 01' 2 || { echo "FAIL  Demo 01 did not load"; exit 1; }
+wait_loaded 'Project: loaded .*[/\\]Demo 01' 2 || { echo "FAIL  Demo 01 did not load"; exit 1; }
 "$CTL" tap 76 108 >/dev/null; "$CTL" tap 993 108 >/dev/null; sleep 1     # MAIN: Sequence tab, "+"
 "$CTL" click Program >/dev/null; "$CTL" tap 993 108 >/dev/null; sleep 1  # Program tab, "+" -> CREATE PROGRAM
 "$CTL" click Drum >/dev/null; "$CTL" click Apply >/dev/null; sleep 1
@@ -84,7 +84,7 @@ cp "$T" "$OUT/times-tone.txt"; : > "$T"
 PROBE="$OUT/pulse-probe.wav"
 FRESH="" KICK_AUDIO_INPUT=pulse:700 start_emulator
 "$CTL" tap 283 150 >/dev/null
-wait_loaded 'Project: loaded .*/Demo 01' 2 || { echo "FAIL  Demo 01 did not load in session 2"; exit 1; }
+wait_loaded 'Project: loaded .*[/\\]Demo 01' 2 || { echo "FAIL  Demo 01 did not load in session 2"; exit 1; }
 note pad2; "$CTL" press "Pad 1" >/dev/null; sleep 2.5   # the reloaded program plays the trimmed file
 "$CTL" press LOOP >/dev/null; sleep 1.5                 # SHIFT + SAMPLER; LENGTH 4 bars
 note rec; "$CTL" press RECORD >/dev/null; sleep 26      # one pass, then it plays

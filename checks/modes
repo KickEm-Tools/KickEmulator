@@ -40,6 +40,10 @@ sincek() { tail -n +"$(( $1 + 1 ))" "$KLOG"; }
 sincep() { tail -n +"$(( $1 + 1 ))" "$PLOG"; }
 hask() { sincek "$1" | grep -F -q -- "$2"; }
 hasp() { sincep "$1" | grep -F -q -- "$2"; }
+waitp() {   # waitp MARK TEXT: as hasp, waiting up to 10 s (a load's last packets may come late)
+    w=0
+    until hasp "$1" "$2"; do w=$((w + 1)); [ "$w" -gt 40 ] && return 1; sleep 0.25; done
+}
 
 record() {   # record KEY STATUS DETAIL
     N=$((N + 1))
@@ -106,8 +110,8 @@ sleep 1
 "$CTL" turn JOG 1 >/dev/null; sleep 0.5
 MP=$(markp)
 "$CTL" press PUSH >/dev/null
-wait_loaded 'Project: loaded .*/Demo 01' 2
-if hasp "$MP" "SimSurface: LED cmd=0 data=8,1"; then record "empty: load" ok "Demo 01 loaded"; else record "empty: load" FAIL "Demo 01 did not load"; fi
+wait_loaded 'Project: loaded .*[/\\]Demo 01' 2
+if waitp "$MP" "SimSurface: LED cmd=0 data=8,1"; then record "empty: load" ok "Demo 01 loaded"; else record "empty: load" FAIL "Demo 01 did not load"; fi
 for K in "NEXT SEQ" "TRACK MIX" "PAD MIX"; do
     "$CTL" press "$K" >/dev/null 2>&1; sleep 1
     for P in P1 P2 P3 P4; do "$CTL" turn $P 2 >/dev/null 2>&1; "$CTL" turn $P -1 >/dev/null 2>&1; done
@@ -132,8 +136,8 @@ PRJ="$(kbuild)/demos/Starter Kit/Starter Kit.kickPrj"
 sleep 1
 MP=$(markp)
 "$CTL" press PUSH >/dev/null
-wait_loaded 'Project: loaded .*/Starter Kit' 2
-if hasp "$MP" "SimSurface: LED cmd=0 data=8,1"; then record PUSH ok "Starter Kit loaded (MAIN lit)"; else record PUSH FAIL "project did not load"; fi
+wait_loaded 'Project: loaded .*[/\\]Starter Kit' 2
+if waitp "$MP" "SimSurface: LED cmd=0 data=8,1"; then record PUSH ok "Starter Kit loaded (MAIN lit)"; else record PUSH FAIL "project did not load"; fi
 shot "00-loaded"
 
 #### Every key, in panel order ##############################################################
@@ -188,10 +192,10 @@ check_key MASTER 19 "19,1" "Tempo source: Sequence 01 Master Tempo"
 check_key LINK 47 - "In screen 47"
 
 # SAVE writes the project (the app adds LOOPER / SAMPLER state on load, so it differs).
-BEFORE=$(stat -f%m "$PRJ")
+BEFORE=$(stat -c%Y "$PRJ" 2>/dev/null || stat -f%m "$PRJ")
 sleep 1.1
 check_key SAVE 11 -
-AFTER=$(stat -f%m "$PRJ")
+AFTER=$(stat -c%Y "$PRJ" 2>/dev/null || stat -f%m "$PRJ")
 if [ "$AFTER" -gt "$BEFORE" ]; then record "SAVE file" ok "Starter Kit.kickPrj rewritten"; else record "SAVE file" FAIL "project file not written"; fi
 
 #### TRACK MUTE: mute tracks while the sequence plays, measured on the probe ################

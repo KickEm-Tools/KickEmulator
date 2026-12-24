@@ -1,7 +1,7 @@
 # modes/fast/: the fork's desktop app against the panel
 
-Fast mode builds the fork's `Kick` app for the desktop (macOS; Linux not yet tried) from the
-fork's own source, connects it to the panel over a pty, and runs it on your machine: quick
+Fast mode builds the fork's `Kick` app for the desktop (macOS and Windows; Linux not yet tried) from the
+fork's own source, connects it to the panel over a pty (a named pipe on Windows), and runs it on your machine: quick
 rebuilds, a debugger, scripted checks. It lives in the launcher, `./kickem run --mode fast` (the
 default), which does this:
 
@@ -50,6 +50,13 @@ default), which does this:
 
 `KickEm-Tools/0700-AAM` branch `integration/standalone` merges every open pull request, for
 running everything at once until they are merged into `main`.
+
+**Windows.** The steps are the same, with these differences: `patches/firmware` is applied to the
+checkout after the fetch; CMake uses Ninja and MSVC, found through `vswhere`; the app is
+`kick/Kick.exe` and looks for its data beside itself, with the samples in `samples/` instead of
+`data/samplesKick/`; the panel gets `--transport pipe` and `KICK_SERIAL_DEVICE` is
+`\\.\pipe\kickem-<pid>`; the cache is `%LOCALAPPDATA%\kickem` and the lock is in `%TEMP%`. `kickem
+stop` ends both programs with `TerminateProcess`, since neither can be sent a SIGTERM there.
 
 **Linux.** The app resolves its data from absolute paths there (`/app/assets`, `/data/sounds`,
 `/home/Kick/...`), so fast mode on Linux also needs those paths to point at the build. This is not

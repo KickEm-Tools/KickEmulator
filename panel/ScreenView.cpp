@@ -1,20 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+#include "../transport/Sockets.h"
+
 #include "ScreenView.h"
 
-#include <cerrno>
+#include <algorithm>
 #include <cstring>
 #include <vector>
 
-#include <netdb.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <poll.h>
-#include <sys/socket.h>
-#include <sys/un.h>
-#include <unistd.h>
-
 namespace sim
 {
+    namespace net = kickem::net;
+
     namespace
     {
         void log( const juce::String& S ) { juce::Logger::writeToLog( "ScreenView: " + S ); }
@@ -26,13 +22,13 @@ namespace sim
             auto* p = static_cast<std::uint8_t*>( Data );
             while( Size > 0 )
             {
-                const auto n = ::recv( Fd, p, Size, 0 );
+                const auto n = net::receive( Fd, p, Size );
                 if( n > 0 )
                 {
                     p += n;
                     Size -= (size_t)n;
                 }
-                else if( n < 0 && errno == EINTR )
+                else if( n < 0 && net::interrupted( net::lastError() ) )
                     continue;
                 else
                     return false;
@@ -69,6 +65,7 @@ namespace sim
         /// Connects to "unix:<path>", a bare path, or "tcp:<host>:<port>"; -1 on failure.
         int connectTo( const juce::String& Source, juce::String& Why )
         {
+            net::startup();
             if( Source.startsWith( "tcp:" ) )
             {
                 const auto rest = Source.substring( 4 );
@@ -78,18 +75,18 @@ namespace sim
                 hints.ai_socktype = SOCK_STREAM;
                 if( ::getaddrinfo( host.toRawUTF8(), port.toRawUTF8(), &hints, &res ) != 0 || res == nullptr )
                     return ( Why = "cannot resolve " + host ), -1;
-                const int fd = ::socket( res->ai_family, res->ai_socktype, res->ai_protocol );
-                const int r  = fd >= 0 ? ::connect( fd, res->ai_addr, res->ai_addrlen ) : -1;
+                const int fd = net::openSocket( res->ai_family, res->ai_socktype, res->ai_protocol );
+                const int r  = fd >= 0 ? ::connect( fd, res->ai_addr, (socklen_t)res->ai_addrlen ) : -1;
                 ::freeaddrinfo( res );
                 if( r != 0 )
                 {
-                    Why = std::strerror( errno );
+                    Why = net::errorText( net::lastError() );
                     if( fd >= 0 )
-                        ::close( fd );
+                        net::closeSocket( fd );
                     return -1;
                 }
                 int one = 1;
-                ::setsockopt( fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof( one ) );
+                ::setsockopt( fd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>( &one ), sizeof( one ) );
                 return fd;
             }
             const auto  path = Source.startsWith( "unix:" ) ? Source.substring( 5 ) : Source;
@@ -98,12 +95,12 @@ namespace sim
                 return ( Why = "socket path too long" ), -1;
             addr.sun_family = AF_UNIX;
             std::strncpy( addr.sun_path, path.toRawUTF8(), sizeof( addr.sun_path ) - 1 );
-            const int fd = ::socket( AF_UNIX, SOCK_STREAM, 0 );
+            const int fd = net::openSocket( AF_UNIX, SOCK_STREAM, 0 );
             if( fd < 0 || ::connect( fd, (sockaddr*)&addr, sizeof( addr ) ) != 0 )
             {
-                Why = std::strerror( errno );
+                Why = net::errorText( net::lastError() );
                 if( fd >= 0 )
-                    ::close( fd );
+                    net::closeSocket( fd );
                 return -1;
             }
             return fd;
@@ -123,7 +120,7 @@ namespace sim
     {
         signalThreadShouldExit();
         if( const int f = fd.load(); f >= 0 )
-            ::shutdown( f, SHUT_RDWR );
+            ::shutdown( f, net::shutdownBoth );
         stopThread( 3000 );
         cancelPendingUpdate();
     }
@@ -291,21 +288,16 @@ namespace sim
         const int f = fd;
         if( f < 0 )
             return false;
-        #ifdef MSG_NOSIGNAL
-        constexpr int sendFlags = MSG_NOSIGNAL;
-        #else
-        constexpr int sendFlags = 0;
-        #endif
         auto* p = static_cast<const std::uint8_t*>( Data );
         while( Size > 0 )
         {
-            const auto n = ::send( f, p, Size, sendFlags );
+            const auto n = net::transmit( f, p, Size );
             if( n > 0 )
             {
                 p += n;
                 Size -= (size_t)n;
             }
-            else if( n < 0 && errno == EINTR )
+            else if( n < 0 && net::interrupted( net::lastError() ) )
                 continue;
             else
                 return false;
@@ -338,7 +330,7 @@ namespace sim
                 std::lock_guard<std::mutex> l( writeLock );
                 fd = -1;
             }
-            ::close( f );
+            net::closeSocket( f );
             if( connected )
             {
                 connected = false;
@@ -443,8 +435,7 @@ namespace sim
         while( !threadShouldExit() )
         {
             // Wake up now and then to notice threadShouldExit.
-            pollfd p{ F, POLLIN, 0 };
-            if( ::poll( &p, 1, 500 ) == 0 )
+            if( net::waitReady( F, false, 500 ) == 0 )
                 continue;
             std::uint8_t type = 0;
             if( !readAll( F, &type, 1 ) )

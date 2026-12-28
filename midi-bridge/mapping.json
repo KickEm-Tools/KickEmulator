@@ -1,0 +1,23 @@
+{
+  "channel": 1,
+  "noteBase": 12,
+  "padNames": ["Pad 1", "Pad 2", "Pad 3", "Pad 4", "Pad 5", "Pad 6", "Pad 7", "Pad 8", "Pad 9", "Pad 10", "Pad 11", "Pad 12", "Pad 13", "Pad 14", "Pad 15", "Pad 16"],
+  "buttonCC": {"PLAY": 57, "STOP": 59, "RECORD": 58, "MAIN": 22, "MENU": 23, "PAD MUTE": 24, "TRACK MUTE": 25, "TC": 26, "STEP SEQ": 83, "PROG EDIT": 27, "GRID": 28, "FX": 29, "ARRANGER": 36, "BROWSE": 38, "SAMPLER": 39, "NOTES": 82, "PUSH": 7},
+  "buttonModes": {"PLAY": "toggle", "STOP": "toggle", "RECORD": "toggle", "MAIN": "toggle", "MENU": "toggle", "PAD MUTE": "toggle", "TRACK MUTE": "toggle", "TC": "toggle", "STEP SEQ": "press", "PROG EDIT": "toggle", "GRID": "toggle", "FX": "toggle", "ARRANGER": "toggle", "BROWSE": "toggle", "SAMPLER": "toggle", "NOTES": "press", "PUSH": "toggle"},
+  "buttonPressValues": {},
+  "modifierCC": 56,
+  "modifierButtonCC": 80,
+  "modifierButtons": ["FULL LEVEL", "16 LEVELS"],
+  "modifierMappings": {"80": ["FULL LEVEL", "16 LEVELS"], "55": ["TAP TEMPO", "screen:Metronome"], "43": ["screen:Metronome", "screen:Metronome"], "37": ["TRACK MIX", "PAD MIX"], "36": ["menu-screen-tap:921:259", "menu-screen-tap:921:259"], "40": ["", "shifted:BROWSE"], "46": ["NOTE REPEAT", "LATCH"], "52": ["screen:Notes", "screen:Notes"], "53": ["", "LOOP"], "84": ["screen:Chords", "screen:Chords"]},
+  "modifierHoldButtons": [],
+  "modifierToggleCCs": [36, 37, 43, 46, 53, 55],
+  "jogCC": {"30": -1, "31": 1, "32": -1, "33": 1},
+  "alternatingButtons": {},
+  "encoders": {"P1": 70, "P2": 71, "P3": 72, "P4": 73, "MASTER": 74, "REC": 75, "JOG": 8},
+  "sliderCC": 1,
+  "relativeCC": [],
+  "device": null,
+  "outputDevice": "Maschine MK3 Virtual Output",
+  "ledFeedback": {"8": 22, "22": 23, "15": 24, "14": 25, "32": 83, "40": 27, "9": 28, "10": 38, "12": 37, "13": 37, "36": 39, "17": 29, "38": 26, "24": 46, "25": 46},
+  "screenFeedbackCCs": {"Metronome": 43}
+}
